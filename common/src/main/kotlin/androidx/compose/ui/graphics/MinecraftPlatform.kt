@@ -33,6 +33,7 @@ import kotlin.math.acos
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -202,20 +203,30 @@ internal class MinecraftPath(
         sweepAngleDegrees: Float,
         forceMoveTo: Boolean,
     ) {
-        if (forceMoveTo) {
-            val cx = (rect.left + rect.right) / 2f
-            val cy = (rect.top + rect.bottom) / 2f
-            val rx = (rect.right - rect.left) / 2f
-            val ry = (rect.bottom - rect.top) / 2f
-            val startRad = startAngleDegrees * PI.toFloat() / 180f
-            moveTo(cx + rx * cos(startRad), cy + ry * sin(startRad))
-        }
+        // 官方/Skia 语义(见 Path.arcTo 文档):
+        // - forceMoveTo = true  → 从弧起点起一条新轮廓;
+        // - forceMoveTo = false → 已有当前点时,先加一条「当前点 → 弧起点」的直线段再接弧;
+        //   路径尚无当前点时退化为起新轮廓。
+        // 命令里保留 forceMoveTo,由 segments() 决定发射 Move 还是 Line。
         commands.add(
             PathCommand.ArcTo(
                 rect.left, rect.top, rect.right, rect.bottom,
-                startAngleDegrees, sweepAngleDegrees, false,
+                startAngleDegrees, sweepAngleDegrees, forceMoveTo,
             )
         )
+        // 当前点推进到弧终点(relative* 系列与 close() 依赖 lastX/lastY)
+        val cx = (rect.left + rect.right) / 2f
+        val cy = (rect.top + rect.bottom) / 2f
+        val rx = (rect.right - rect.left) / 2f
+        val ry = (rect.bottom - rect.top) / 2f
+        val endRad = (startAngleDegrees + sweepAngleDegrees) * PI.toFloat() / 180f
+        lastX = cx + rx * cos(endRad)
+        lastY = cy + ry * sin(endRad)
+        if (forceMoveTo) {
+            val startRad = startAngleDegrees * PI.toFloat() / 180f
+            startX = cx + rx * cos(startRad)
+            startY = cy + ry * sin(startRad)
+        }
     }
 
     @Deprecated("Prefer usage of addRect() with a winding direction", replaceWith = ReplaceWith("addRect(rect)"), level = DeprecationLevel.HIDDEN)
@@ -333,7 +344,9 @@ internal class MinecraftPath(
                     ),
                     command.startAngleDegrees,
                     command.sweepAngleDegrees,
-                    false,
+                    // 必须沿用原命令的 forceMoveTo:写死 false 会把「起新轮廓的弧」
+                    // 变成「接在上一轮廓末尾的弧」,轮廓整体错位
+                    command.forceMoveTo,
                 )
 
                 is PathCommand.Close   -> close()
@@ -369,6 +382,13 @@ internal class MinecraftPath(
                     c.x3 + offset.x, c.y3 + offset.y,
                 )
 
+                // ArcTo 以「椭圆外接矩形」表达,平移矩形即可(角度不变)
+                is PathCommand.ArcTo   -> commands[i] = PathCommand.ArcTo(
+                    c.left + offset.x, c.top + offset.y,
+                    c.right + offset.x, c.bottom + offset.y,
+                    c.startAngleDegrees, c.sweepAngleDegrees, c.forceMoveTo,
+                )
+
                 else                   -> Unit
             }
         }
@@ -386,6 +406,7 @@ internal class MinecraftPath(
                 is PathCommand.LineTo  -> listOf(command.x to command.y)
                 is PathCommand.QuadTo  -> listOf(command.x1 to command.y1, command.x2 to command.y2)
                 is PathCommand.CubicTo -> listOf(command.x1 to command.y1, command.x2 to command.y2, command.x3 to command.y3)
+                is PathCommand.ArcTo   -> arcExtentPoints(command)
                 else                   -> emptyList()
             }
             for ((x, y) in pts) {
@@ -399,6 +420,40 @@ internal class MinecraftPath(
         return if (hasPoint) Rect(minX, minY, maxX, maxY) else Rect.Zero
     }
 
+    /**
+     * 椭圆弧的包围盒极值点:起止点 + 落在扫掠区间内的四个轴向极值角
+     * (0°/90°/180°/270°)。整圆及以上扫掠直接取外接矩形四边中点。
+     */
+    private fun arcExtentPoints(c: PathCommand.ArcTo): List<Pair<Float, Float>> {
+        val cx = (c.left + c.right) / 2f
+        val cy = (c.top + c.bottom) / 2f
+        val rx = (c.right - c.left) / 2f
+        val ry = (c.bottom - c.top) / 2f
+        val startRad = c.startAngleDegrees * PI.toFloat() / 180f
+        val sweepRad = c.sweepAngleDegrees * PI.toFloat() / 180f
+        val endRad = startRad + sweepRad
+        val pts = ArrayList<Pair<Float, Float>>(6)
+        pts.add((cx + rx * cos(startRad)) to (cy + ry * sin(startRad)))
+        pts.add((cx + rx * cos(endRad)) to (cy + ry * sin(endRad)))
+        val quarter = PI.toFloat() / 2f
+        if (abs(sweepRad) >= 2f * PI.toFloat()) {
+            pts.add((cx + rx) to cy)
+            pts.add((cx - rx) to cy)
+            pts.add(cx to (cy + ry))
+            pts.add(cx to (cy - ry))
+        } else {
+            val lo = min(startRad, endRad)
+            val hi = max(startRad, endRad)
+            var k = ceil(lo / quarter).toInt()
+            while (k * quarter <= hi) {
+                val a = k * quarter
+                pts.add((cx + rx * cos(a)) to (cy + ry * sin(a)))
+                k++
+            }
+        }
+        return pts
+    }
+
     override fun op(path1: Path, path2: Path, operation: PathOperation): Boolean {
         throw UnsupportedOperationException("Path.op($operation) is not supported in v1")
     }
@@ -406,17 +461,33 @@ internal class MinecraftPath(
     /** 供 [PathIterator] 遍历的扁平化点序列 */
     internal fun segments(): List<PathSegmentData> {
         val result = ArrayList<PathSegmentData>()
+        // 是否已有当前点(决定 arcTo(forceMoveTo=false) 补 Move 还是补 Line)
+        var hasCurrent = false
         for (command in commands) {
             when (command) {
-                is PathCommand.MoveTo  -> result.add(PathSegmentData(Move, floatArrayOf(command.x, command.y)))
-                is PathCommand.LineTo  -> result.add(PathSegmentData(Line, floatArrayOf(command.x, command.y)))
-                is PathCommand.QuadTo  -> result.add(
-                    PathSegmentData(Quadratic, floatArrayOf(command.x1, command.y1, command.x2, command.y2))
-                )
+                is PathCommand.MoveTo  -> {
+                    result.add(PathSegmentData(Move, floatArrayOf(command.x, command.y)))
+                    hasCurrent = true
+                }
 
-                is PathCommand.CubicTo -> result.add(
-                    PathSegmentData(Cubic, floatArrayOf(command.x1, command.y1, command.x2, command.y2, command.x3, command.y3))
-                )
+                is PathCommand.LineTo  -> {
+                    result.add(PathSegmentData(Line, floatArrayOf(command.x, command.y)))
+                    hasCurrent = true
+                }
+
+                is PathCommand.QuadTo  -> {
+                    result.add(
+                        PathSegmentData(Quadratic, floatArrayOf(command.x1, command.y1, command.x2, command.y2))
+                    )
+                    hasCurrent = true
+                }
+
+                is PathCommand.CubicTo -> {
+                    result.add(
+                        PathSegmentData(Cubic, floatArrayOf(command.x1, command.y1, command.x2, command.y2, command.x3, command.y3))
+                    )
+                    hasCurrent = true
+                }
 
                 is PathCommand.ArcTo   -> {
                     val cx = (command.left + command.right) / 2f
@@ -425,6 +496,17 @@ internal class MinecraftPath(
                     val ry = (command.bottom - command.top) / 2f
                     val startRad = command.startAngleDegrees * PI.toFloat() / 180f
                     val sweepRad = command.sweepAngleDegrees * PI.toFloat() / 180f
+                    // 弧起点:forceMoveTo → 起新轮廓;否则已有当前点时补一条连接直线段,
+                    // 尚无当前点时退化为起新轮廓(与 Skia 一致)
+                    val sx = cx + rx * cos(startRad)
+                    val sy = cy + ry * sin(startRad)
+                    if (command.forceMoveTo || !hasCurrent) {
+                        result.add(PathSegmentData(Move, floatArrayOf(sx, sy)))
+                    } else {
+                        result.add(PathSegmentData(Line, floatArrayOf(sx, sy)))
+                    }
+                    hasCurrent = true
+                    // 弧本体:从 i = 1 起(起点已由上面的 Move/Line 给出,避免重复点)
                     val steps = arcSteps(max(abs(rx), abs(ry)), sweepRad)
                     for (i in 1..steps) {
                         val angle = startRad + sweepRad * i / steps
@@ -434,7 +516,10 @@ internal class MinecraftPath(
                     }
                 }
 
-                is PathCommand.Close   -> result.add(PathSegmentData(Close, floatArrayOf()))
+                is PathCommand.Close   -> {
+                    result.add(PathSegmentData(Close, floatArrayOf()))
+                    hasCurrent = false
+                }
             }
         }
         return result

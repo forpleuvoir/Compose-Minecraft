@@ -21,6 +21,7 @@ import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GeometryTessel
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.GuiCommandSink
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.MinecraftGuiTriangles
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.ColorEvaluator
+import moe.forpleuvoir.compose_minecraft.platform.render.paint.GradientField
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.toArgb
 import org.joml.Matrix3x2f
 import kotlin.math.max
@@ -123,6 +124,8 @@ internal class PerspectiveBackend(internal var sink: GuiCommandSink) {
         fun tessellated(tessellate: (GeometryTessellator.Sink) -> Unit) {
             // 像素场景(1:1),AA 距离不再乘 guiScale
             triangleSink.aaScale = matrixScale(m2)
+            // 渐变场:让三角化器感知着色器(径向/扫描需在填充网格内部补采样顶点)
+            triangleSink.gradientField = GradientField.of(paint.shader)
             triangleSink.clear()
             tessellate(triangleSink)
             if (triangleSink.vertexCount < 3) return
@@ -158,14 +161,18 @@ internal class PerspectiveBackend(internal var sink: GuiCommandSink) {
             // 平台适配点(修复):3D 路径同样按 style 分流 —— Fill 走实心 quad,
             // Stroke 走三角化描边带(与主路径一致,见 render() 内 DrawRectCommand)。
             is DrawRectCommand                     ->
-                if (paint.style == PaintingStyle.Fill) {
+                // 平台适配点(修复):3D 路径同样按 style 分流 —— Fill 走实心 quad,
+                // Stroke 走三角化描边带(与主路径一致,见 render() 内 DrawRectCommand)。
+                // 带径向/扫描渐变的 Fill 也必须走三角化:4 角顶点无法还原非线性渐变,
+                // roundRect(半径 0) 退化出的 rectGrid 会在渐变场下沿色标等值线切分。
+                if (paint.style == PaintingStyle.Fill && GradientField.of(paint.shader) == null) {
                     quad(command.left, command.top, command.right, command.bottom)
                 } else {
                     tessellated { sink ->
                         GeometryTessellator.roundRect(
                             command.left, command.top, command.right, command.bottom,
                             0f, 0f,
-                            fill = false,
+                            fill = paint.style == PaintingStyle.Fill,
                             strokeWidth = paint.strokeWidth,
                             sink = sink,
                             join = paint.strokeJoin,
@@ -177,7 +184,8 @@ internal class PerspectiveBackend(internal var sink: GuiCommandSink) {
 
             is DrawRoundRectCommand                ->
                 if (command.radiusX <= 1f && command.radiusY <= 1f &&
-                    paint.style == PaintingStyle.Fill
+                    paint.style == PaintingStyle.Fill &&
+                    GradientField.of(paint.shader) == null
                 ) {
                     quad(command.left, command.top, command.right, command.bottom)
                 } else {

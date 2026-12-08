@@ -8,6 +8,7 @@ import net.minecraft.client.gui.navigation.ScreenRectangle
 import moe.forpleuvoir.compose_minecraft.platform.render.CustomDrawContext
 import moe.forpleuvoir.compose_minecraft.platform.render.MinecraftRenderPlugins
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.ColorEvaluator
+import moe.forpleuvoir.compose_minecraft.platform.render.paint.GradientField
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.toArgb
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.GuiCommandSink
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GeometryTessellator
@@ -720,6 +721,8 @@ internal class GuiStateBackend : GeometryBackend {
         var vertices = triangleCache[key]
         if (vertices == null) {
             triangleSink.aaScale = aaScale
+            // 渐变场:让三角化器感知着色器(径向/扫描需在填充网格内部补采样顶点)
+            triangleSink.gradientField = GradientField.of(paint.shader)
             triangleSink.clear()
             tessellate(triangleSink)
             if (triangleSink.vertexCount < 3) return
@@ -992,6 +995,33 @@ internal class GuiStateBackend : GeometryBackend {
                 else                         -> 4
             }
         )
+        // 渐变**参数**同样影响三角化:Sink.gradientField 决定填充网格沿哪些等值线切分、
+        // 细分到多细(径向看 center/radius/stops,扫描看 center/stops)。只混类型会让
+        // 「同一路径换一组同类型 brush」命中同一份顶点几何 → 渐变错位。
+        when (val shader = paint.shader) {
+            is RadialGradientShaderData -> {
+                mix(shader.center.x); mix(shader.center.y); mix(shader.radius)
+                mix(
+                    when (shader.tileMode) {
+                        TileMode.Clamp    -> 0
+                        TileMode.Repeated -> 1
+                        TileMode.Mirror   -> 2
+                        TileMode.Decal    -> 3
+                        else              -> 4
+                    }
+                )
+                mix(shader.colors.size)
+                shader.colorStops?.let { for (v in it) mix(v) }
+            }
+
+            is SweepGradientShaderData  -> {
+                mix(shader.center.x); mix(shader.center.y)
+                mix(shader.colors.size)
+                shader.colorStops?.let { for (v in it) mix(v) }
+            }
+
+            else                        -> Unit
+        }
         // join/miter/pathEffect 影响描边几何,必须进指纹
         mix(
             when (paint.strokeJoin) {

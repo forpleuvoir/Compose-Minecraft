@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.MinecraftCanvas.DrawVerticesCommand
 import androidx.compose.ui.graphics.PaintingStyle
 import androidx.compose.ui.graphics.VertexMode
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.ColorEvaluator
+import moe.forpleuvoir.compose_minecraft.platform.render.paint.GradientField
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GeometryTessellator
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GeometryTessellator.Sink
 import moe.forpleuvoir.compose_minecraft.platform.render.text.GlyphCache
@@ -455,10 +456,12 @@ internal class RasterBackend(
         cmd: DrawCommand,
         tessellate: (Sink) -> Unit,
     ) {
+        val paint = cmd.paint ?: return
         val sink = Sink()
+        // 渐变场:让三角化器感知着色器(径向/扫描需在填充网格内部补采样顶点)
+        sink.gradientField = GradientField.of(paint.shader)
         tessellate(sink)
         val data = sink.toArray()
-        val paint = cmd.paint ?: return
         val shader = paint.shader
         if (shader != null) {
             val vertexColors = RasterGradientSampler.gradientVertexColors(shader, data, sink.vertexCount, paint.alpha)

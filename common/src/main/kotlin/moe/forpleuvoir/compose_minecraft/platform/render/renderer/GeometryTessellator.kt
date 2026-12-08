@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import moe.forpleuvoir.compose_minecraft.platform.render.paint.GradientField
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
@@ -89,6 +90,17 @@ internal object GeometryTessellator {
          * 由回放端在每命令前设置;coverage 距离按它换算。
          */
         var aaScale: Float = 1f
+
+        /**
+         * 渐变场(可选):回放端在每命令前按 `paint.shader` 设置(与 [aaScale] 同级)。
+         *
+         * 非空时,**填充**网格会沿色标等值线切分、并按 t 场的非线性误差自适应补内部顶点,
+         * 使「顶点采样 + GPU 逐三角形线性插值」能还原径向 / 扫描渐变;描边带与 coverage
+         * 过渡带不受影响(它们只有 1.5px 宽,渐变在其内可视为线性)。
+         *
+         * 线性渐变与纯色为 null(见 [GradientField] 类文档),填充几何与无渐变时完全一致。
+         */
+        var gradientField: GradientField? = null
 
         private var data = FloatArray(384)
 
@@ -379,6 +391,192 @@ internal object GeometryTessellator {
         return out
     }
 
+    // ── 渐变感知细分 ──────────────────────────────────────────────────────
+    //
+    // 平台渐变 = 顶点采样 + GPU 逐三角形线性插值。径向 / 扫描渐变的 t 场非线性,填充网格
+    // 若只在轮廓上放顶点,插值结果会严重失真(详见 [GradientField] 类文档)。
+    // 这里对**内部填充三角形**做两件事,让每个三角形内部的颜色场重新变回仿射:
+    //
+    // 1. **按 t 场非线性误差自适应细分**:t 场本身在三角形内近似线性后,顶点插值才精确;
+    // 2. **沿色标等值线切分**:颜色映射在 t 空间的断点(色标 / 平铺整数 / sweep 接缝)
+    //    处换段,跨段三角形必须切开,否则硬台阶被抹成一条斜坡。
+    //
+    // **顺序不能反**:等值线切分依赖「t 在边上线性」这一前提,而耳切出来的跨环细长三角形
+    // 上 t 高度非线性(弦中点偏离可达几十像素),此时按线性 t 插值出的切点几何不准,
+    // 碎片会互相重叠 / 露缝(实测内弧处 alpha 误差 0.53)。必须先细分到 t 近似线性再切。
+    //
+    // 只处理内部填充:外扩带 / 内缩带只有 1.5px 宽,渐变在其内可视为线性。
+
+    /** t 场线性化误差容限(乘以色标间最大颜色差 ≈ 可见色差上限) */
+    private const val GRADIENT_T_TOLERANCE = 0.004f
+
+    /** 递归最大深度(切分与二分共用同一计数器) */
+    private const val GRADIENT_MAX_DEPTH = 16
+
+    /** 三角形边长低于该物理像素数不再细分(保护 sweep 在圆心处的奇点) */
+    private const val GRADIENT_MIN_EDGE_PX = 1.5f
+
+    /**
+     * 单个子路径的**细分**预算(只计二分次数,不计输出三角形)。
+     * 预算只约束「平滑度细分」,**色标等值线切分始终执行** —— 预算耗尽时退化为
+     * 「台阶仍然锐利、曲线略有折面」,而不是整块回到未修复的失真状态。
+     */
+    private const val GRADIENT_SUBDIVIDE_BUDGET = 20000
+
+    private val gradientBreaks = FloatArray(GradientField.MAX_BREAKS)
+    private var gradientBudget = 0
+
+    /**
+     * 内部填充三角形的唯一出口:无渐变场时原样提交(几何与旧实现逐字一致);
+     * 有渐变场时走 [refineFillTriangle]。
+     */
+    private fun emitFillTriangle(
+        sink: Sink,
+        ax: Float, ay: Float, ac: Float,
+        bx: Float, by: Float, bc: Float,
+        cx: Float, cy: Float, cc: Float,
+    ) {
+        val field = sink.gradientField
+        if (field == null) {
+            sink.triangle(ax, ay, ac, bx, by, bc, cx, cy, cc)
+            return
+        }
+        refineFillTriangle(sink, field, ax, ay, ac, bx, by, bc, cx, cy, cc, 0)
+    }
+
+    private fun refineFillTriangle(
+        sink: Sink,
+        field: GradientField,
+        ax: Float, ay: Float, ac: Float,
+        bx: Float, by: Float, bc: Float,
+        cx: Float, cy: Float, cc: Float,
+        depth: Int,
+    ) {
+        var ta = field.t(ax, ay)
+        var tb = field.t(bx, by)
+        var tc = field.t(cx, cy)
+        if (field.wraps) {
+            // 角度解缠:让三个 t 落在同一圈(否则跨 ±π 接缝的三角形会被判成跨越半个色环)
+            val hi = max(ta, max(tb, tc))
+            if (hi - min(ta, min(tb, tc)) > 0.5f) {
+                if (ta < hi - 0.5f) ta += 1f
+                if (tb < hi - 0.5f) tb += 1f
+                if (tc < hi - 0.5f) tc += 1f
+            }
+        }
+        val tMin = min(ta, min(tb, tc))
+        val tMax = max(ta, max(tb, tc))
+
+        // 1. t 场线性化误差判定:三边中点 + 形心,与顶点线性插值比较。
+        //    **必须先做这一步**:色标等值线切分依赖「t 在边上是线性的」这一前提,
+        //    跨环细长三角形上 t 高度非线性(弦中点偏离可达几十像素),此时按线性 t
+        //    插值出的切点几何不准,碎片会互相重叠 / 露缝(实测内弧处误差 0.53)。
+        val mabx = (ax + bx) * 0.5f; val maby = (ay + by) * 0.5f
+        val mbcx = (bx + cx) * 0.5f; val mbcy = (by + cy) * 0.5f
+        val mcax = (cx + ax) * 0.5f; val mcay = (cy + ay) * 0.5f
+        val gx = (ax + bx + cx) / 3f; val gy = (ay + by + cy) / 3f
+        val err = max(
+            max(
+                abs(field.t(mabx, maby) - (ta + tb) * 0.5f),
+                abs(field.t(mbcx, mbcy) - (tb + tc) * 0.5f),
+            ),
+            max(
+                abs(field.t(mcax, mcay) - (tc + ta) * 0.5f),
+                abs(field.t(gx, gy) - (ta + tb + tc) / 3f),
+            ),
+        )
+        val maxEdgePx = max(
+            max(dist(ax, ay, bx, by), dist(bx, by, cx, cy)),
+            dist(cx, cy, ax, ay),
+        ) * sink.aaScale
+
+        val canSubdivide = depth < GRADIENT_MAX_DEPTH &&
+            gradientBudget > 0 &&
+            maxEdgePx > GRADIENT_MIN_EDGE_PX &&
+            err > GRADIENT_T_TOLERANCE
+
+        if (!canSubdivide) {
+            // 2. t 已在三角形内近似线性 → 沿色标等值线切分是几何准确的。
+            //    每次只切第一个断点,子三角形递归处理剩余断点。
+            if (depth < GRADIENT_MAX_DEPTH) {
+                val n = field.collectBreaks(tMin, tMax, gradientBreaks)
+                if (n > 0) {
+                    val brk = gradientBreaks[0]
+                    val aLo = ta < brk
+                    val bLo = tb < brk
+                    val cLo = tc < brk
+                    val loCount = (if (aLo) 1 else 0) + (if (bLo) 1 else 0) + (if (cLo) 1 else 0)
+                    if (loCount == 1 || loCount == 2) {
+                        if (loCount == 1) {
+                            // 孤立顶点在低侧
+                            when {
+                                aLo -> splitAtT(sink, field, brk, depth, ax, ay, ac, ta, bx, by, bc, tb, cx, cy, cc, tc)
+                                bLo -> splitAtT(sink, field, brk, depth, bx, by, bc, tb, cx, cy, cc, tc, ax, ay, ac, ta)
+                                else -> splitAtT(sink, field, brk, depth, cx, cy, cc, tc, ax, ay, ac, ta, bx, by, bc, tb)
+                            }
+                        } else {
+                            // 孤立顶点在高侧
+                            when {
+                                !aLo -> splitAtT(sink, field, brk, depth, ax, ay, ac, ta, bx, by, bc, tb, cx, cy, cc, tc)
+                                !bLo -> splitAtT(sink, field, brk, depth, bx, by, bc, tb, cx, cy, cc, tc, ax, ay, ac, ta)
+                                else -> splitAtT(sink, field, brk, depth, cx, cy, cc, tc, ax, ay, ac, ta, bx, by, bc, tb)
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+            sink.triangle(ax, ay, ac, bx, by, bc, cx, cy, cc)
+            return
+        }
+        gradientBudget--
+
+        // 3. 最长边二分(而非四分):耳切出来的三角形多是**跨环的细长条**,
+        //    四分会把长边对半切的同时把短边也对半切,细长条数量按 4^k 爆炸
+        //    (实测单扇区 11k 三角形);最长边二分只沿长边收敛,同样的 t 误差下
+        //    三角形数少一个数量级。pipeline 已关闭背面剔除,绕序无关。
+        val mabc = (ac + bc) * 0.5f
+        val mbcc = (bc + cc) * 0.5f
+        val mcac = (cc + ac) * 0.5f
+        val nd = depth + 1
+        val dab = (ax - bx) * (ax - bx) + (ay - by) * (ay - by)
+        val dbc = (bx - cx) * (bx - cx) + (by - cy) * (by - cy)
+        val dca = (cx - ax) * (cx - ax) + (cy - ay) * (cy - ay)
+        if (dab >= dbc && dab >= dca) {
+            refineFillTriangle(sink, field, ax, ay, ac, mabx, maby, mabc, cx, cy, cc, nd)
+            refineFillTriangle(sink, field, mabx, maby, mabc, bx, by, bc, cx, cy, cc, nd)
+        } else if (dbc >= dca) {
+            refineFillTriangle(sink, field, ax, ay, ac, bx, by, bc, mbcx, mbcy, mbcc, nd)
+            refineFillTriangle(sink, field, ax, ay, ac, mbcx, mbcy, mbcc, cx, cy, cc, nd)
+        } else {
+            refineFillTriangle(sink, field, ax, ay, ac, bx, by, bc, mcax, mcay, mcac, nd)
+            refineFillTriangle(sink, field, mcax, mcay, mcac, bx, by, bc, cx, cy, cc, nd)
+        }
+    }
+
+    /**
+     * 用等值线 t = [brk] 把三角形切成「孤立顶点 L 侧的小三角形」+「对侧四边形(2 三角形)」。
+     * 交点沿边线性插值(t 在边上也按线性近似);切出的子三角形再递归走 [refineFillTriangle]。
+     */
+    private fun splitAtT(
+        sink: Sink,
+        field: GradientField,
+        brk: Float,
+        depth: Int,
+        lx: Float, ly: Float, lc: Float, lt: Float,
+        h1x: Float, h1y: Float, h1c: Float, h1t: Float,
+        h2x: Float, h2y: Float, h2c: Float, h2t: Float,
+    ) {
+        val u1 = ((brk - lt) / (h1t - lt)).coerceIn(0f, 1f)
+        val u2 = ((brk - lt) / (h2t - lt)).coerceIn(0f, 1f)
+        val p1x = lx + (h1x - lx) * u1; val p1y = ly + (h1y - ly) * u1; val p1c = lc + (h1c - lc) * u1
+        val p2x = lx + (h2x - lx) * u2; val p2y = ly + (h2y - ly) * u2; val p2c = lc + (h2c - lc) * u2
+        val nd = depth + 1
+        refineFillTriangle(sink, field, lx, ly, lc, p1x, p1y, p1c, p2x, p2y, p2c, nd)
+        refineFillTriangle(sink, field, p1x, p1y, p1c, h1x, h1y, h1c, h2x, h2y, h2c, nd)
+        refineFillTriangle(sink, field, p1x, p1y, p1c, h2x, h2y, h2c, p2x, p2y, p2c, nd)
+    }
+
     // ── 填充三环 ──────────────────────────────────────────────────────────
 
     /**
@@ -386,6 +584,7 @@ internal object GeometryTessellator {
      * 自交路径 → [splitFill] 切分为 EvenOdd 子环。
      */
     private fun fillPolygon(ptsIn: FloatArray, sink: Sink) {
+        gradientBudget = GRADIENT_SUBDIVIDE_BUDGET
         val pts = simplifyPolygon(ptsIn, sink.aaScale)
         val n = pts.size / 2
         if (n < 3) return
@@ -457,7 +656,8 @@ internal object GeometryTessellator {
             val dc = trueDist(ccx, ccy)
             for (i in 0 until m) {
                 val j = (i + 1) % m
-                sink.triangle(
+                emitFillTriangle(
+                    sink,
                     inner[i * 2], inner[i * 2 + 1], trueDist(inner[i * 2], inner[i * 2 + 1]),
                     inner[j * 2], inner[j * 2 + 1], trueDist(inner[j * 2], inner[j * 2 + 1]),
                     ccx, ccy, dc,
@@ -503,7 +703,8 @@ internal object GeometryTessellator {
             val b = i
             val c = next[i]
             if (isEar(a, b, c, orientation, xs, ys, next, remaining)) {
-                sink.triangle(
+                emitFillTriangle(
+                    sink,
                     xs[a], ys[a], trueDist(xs[a], ys[a]),
                     xs[b], ys[b], trueDist(xs[b], ys[b]),
                     xs[c], ys[c], trueDist(xs[c], ys[c]),
@@ -521,7 +722,8 @@ internal object GeometryTessellator {
             val a = prev[idx]
             val b = idx
             val c = next[idx]
-            sink.triangle(
+            emitFillTriangle(
+                sink,
                 xs[a], ys[a], trueDist(xs[a], ys[a]),
                 xs[b], ys[b], trueDist(xs[b], ys[b]),
                 xs[c], ys[c], trueDist(xs[c], ys[c]),
@@ -1533,6 +1735,7 @@ internal object GeometryTessellator {
         val w = right - left
         val h = bottom - top
         if (w <= 0f || h <= 0f) return
+        gradientBudget = GRADIENT_SUBDIVIDE_BUDGET
 
         val minCell = 4f
         val maxCells = 4096
@@ -1558,7 +1761,10 @@ internal object GeometryTessellator {
             for (c in 0 until cols) {
                 val x0 = left + stepX * c
                 val x1 = if (c == cols - 1) right else x0 + stepX
-                sink.quad(x0, y0, x1, y0, x1, y1, x0, y1)
+                // 走 emitFillTriangle(而非 sink.quad):渐变场存在时沿色标等值线切分,
+                // 让网格在色标台阶处保持锐利(4px 单元本身已满足 t 场线性化精度)
+                emitFillTriangle(sink, x0, y0, OPAQUE, x1, y0, OPAQUE, x1, y1, OPAQUE)
+                emitFillTriangle(sink, x0, y0, OPAQUE, x1, y1, OPAQUE, x0, y1, OPAQUE)
             }
         }
     }
@@ -1783,8 +1989,14 @@ internal object GeometryTessellator {
                     if (!hasPoint) {
                         current.add(lastX); current.add(lastY); hasPoint = true
                     }
-                    lastX = p[0]; lastY = p[1]
-                    current.add(lastX); current.add(lastY)
+                    // 零长度 lineTo(目标点与当前点重合)是语义空操作,不入点:
+                    // 否则描边带会出现零长度段 → 段方向归一化得到 NaN 法线。
+                    // (arcTo(forceMoveTo=false) 会补一条「当前点 → 弧起点」的连接线段,
+                    //  圆角切点首尾相接时它就是零长度的。)
+                    if (dist(lastX, lastY, p[0], p[1]) > 1e-4f) {
+                        lastX = p[0]; lastY = p[1]
+                        current.add(lastX); current.add(lastY)
+                    }
                 }
 
                 MinecraftPath.PathSegmentType.Quadratic -> {
