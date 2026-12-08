@@ -228,6 +228,12 @@ fun MinecraftDevSceneContent() {
             )
 
             DevMenuButton(
+                title = "方块渲染测试 (MinecraftBlock)",
+                subtitle = "按 BlockState 离屏 PIP 渲染: 状态变体(楼梯朝向/上下半/水logged)、染色、自发光、方块实体(箱子内容)",
+                onClick = { ComposeScreen.open { BlockDevScene() } },
+            )
+
+            DevMenuButton(
                 title = "Alpha 透传测试",
                 subtitle = "单个 Box + graphicsLayer(alpha=0.5) + drawMinecraftTexture, 验证透明度",
                 onClick = { ComposeScreen.open { AlphaTestScene() } },

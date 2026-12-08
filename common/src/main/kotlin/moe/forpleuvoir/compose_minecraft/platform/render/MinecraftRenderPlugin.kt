@@ -3,6 +3,7 @@ import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.GuiCommandSink
 
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Paint
+import moe.forpleuvoir.compose_minecraft.platform.render.plugins.McBlockPlugin
 import moe.forpleuvoir.compose_minecraft.platform.render.plugins.McEntityPlugin
 import moe.forpleuvoir.compose_minecraft.platform.render.plugins.McItemPlugin
 import moe.forpleuvoir.compose_minecraft.platform.render.plugins.McTexturePlugin
@@ -59,6 +60,7 @@ fun interface MinecraftRenderPlugin {
  * - [McTexturePlugin]: 渲染 MC 原生纹理
  * - [McItemPlugin]: 渲染 MC 物品
  * - [McEntityPlugin]: 渲染 MC 实体
+ * - [McBlockPlugin]: 渲染 MC 方块(按 `BlockState`,含状态变体与方块实体)
  */
 object MinecraftRenderPlugins {
 
@@ -74,6 +76,7 @@ object MinecraftRenderPlugins {
         register(McTexturePlugin)
         register(McItemPlugin)
         register(McEntityPlugin)
+        register(McBlockPlugin)
         register(McTooltipPlugin)
     }
 

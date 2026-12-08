@@ -32,8 +32,10 @@ import org.joml.Matrix3x2f
 import org.joml.Matrix4f
 import org.joml.Vector2f
 import moe.forpleuvoir.compose_minecraft.platform.render.state.ItemRenderState
+import moe.forpleuvoir.compose_minecraft.platform.render.state.BlockRenderState
 import moe.forpleuvoir.compose_minecraft.platform.render.pip.EntityPipRenderState
 import moe.forpleuvoir.compose_minecraft.platform.render.pip.ComposeOversizedItemRenderer
+import moe.forpleuvoir.compose_minecraft.platform.render.pip.ComposeBlockRenderer
 import moe.forpleuvoir.compose_minecraft.platform.render.pip.ComposeOversizedEntityRenderer
 import java.util.*
 import kotlin.coroutines.cancellation.CancellationException
@@ -71,6 +73,13 @@ interface GuiCommandSink {
      * 默认空实现(不支持实体的 sink 忽略)。
      */
     fun addEntity(entity: EntityPipRenderState) = Unit
+
+    /**
+     * 追加一个方块渲染状态:携带 `BlockState` 解析出的方块模型(+ 可选方块实体),
+     * 由渲染器在 prepare 阶段经 [moe.forpleuvoir.compose_minecraft.platform.render.pip.ComposeBlockRenderer]
+     * 离屏 PIP 渲染。默认空实现(不支持方块的 sink 忽略)。
+     */
+    fun addBlock(block: BlockRenderState) = Unit
 
     /**
      * 追加一个画中画渲染状态(原版 [GuiRenderState.addPicturesInPictureState]):
@@ -131,12 +140,13 @@ class ComposeGuiRenderer : GuiCommandSink {
      */
     private val items = ArrayList<Item>()
 
-    /** 单个有序命令:元素/文本/物品/实体画中画/画中画五选一;[scale] = 原版通道坐标换算(1f = 已像素空间) */
+    /** 单个有序命令:元素/文本/物品/实体画中画/方块/画中画六选一;[scale] = 原版通道坐标换算(1f = 已像素空间) */
     private class Item(
         val element: GuiElementRenderState? = null,
         val text: GuiTextRenderState? = null,
         val itemState: ItemRenderState? = null,
         val entityState: EntityPipRenderState? = null,
+        val blockState: BlockRenderState? = null,
         val pipState: PictureInPictureRenderState? = null,
         val scale: Float = 1f,
     )
@@ -189,6 +199,14 @@ class ComposeGuiRenderer : GuiCommandSink {
     private val entityPipRenderers = LinkedHashMap<Any, ComposeOversizedEntityRenderer>()
 
     /**
+     * 方块离屏(PIP)渲染器缓存:按 [BlockRenderState.identityKey]
+     * ([moe.forpleuvoir.compose_minecraft.platform.render.state.BlockPipKey]:
+     * 方块状态 + 尺寸 + 旋转 + fill + 位移 + 方块实体实例标识)各持独立纹理;
+     * 淘汰策略同物品(帧末清理本帧未使用)。
+     */
+    private val blockPipRenderers = LinkedHashMap<Any, ComposeBlockRenderer>()
+
+    /**
      * 原版 [net.minecraft.client.gui.render.GuiRenderer.clearUnusedOversizedItemRenderers]:
      * 帧末关闭本帧没被用到的 PIP 渲染器并释放其纹理,用过的清标志留给下一帧。
      * 调用点在 draw/submit 之后,此时本帧命令已提交,释放纹理安全。
@@ -207,6 +225,17 @@ class ComposeGuiRenderer : GuiCommandSink {
         }
         if (entityPipRenderers.isNotEmpty()) {
             val iterator = entityPipRenderers.entries.iterator()
+            while (iterator.hasNext()) {
+                val renderer = iterator.next().value
+                if (renderer.usedOnThisFrame) renderer.resetUsedOnThisFrame()
+                else {
+                    renderer.close()
+                    iterator.remove()
+                }
+            }
+        }
+        if (blockPipRenderers.isNotEmpty()) {
+            val iterator = blockPipRenderers.entries.iterator()
             while (iterator.hasNext()) {
                 val renderer = iterator.next().value
                 if (renderer.usedOnThisFrame) renderer.resetUsedOnThisFrame()
@@ -285,6 +314,11 @@ class ComposeGuiRenderer : GuiCommandSink {
     override fun addEntity(entity: EntityPipRenderState) {
         flushTextBatch()
         items.add(Item(entityState = entity))
+    }
+
+    override fun addBlock(block: BlockRenderState) {
+        flushTextBatch()
+        items.add(Item(blockState = block))
     }
 
     override fun addPicturesInPictureState(state: PictureInPictureRenderState) {
@@ -489,6 +523,7 @@ class ComposeGuiRenderer : GuiCommandSink {
                 }
                 item.itemState != null -> prepareItem(item.itemState, mc)
                 item.entityState != null -> prepareEntity(item.entityState, mc)
+                item.blockState != null -> prepareBlock(item.blockState, mc)
                 item.pipState != null -> { /* 其他 PIP 类型暂不处理 */ }
             }
         }
@@ -542,6 +577,31 @@ class ComposeGuiRenderer : GuiCommandSink {
         renderer.markUsedOnThisFrame()
         renderer.prepare(entry.state, mc.gameRenderer.featureRenderDispatcher(), 1, entry.color, entry.pose)
     }
+
+    /**
+     * 方块离屏渲染:每个 [BlockRenderState.identityKey](方块状态 + 尺寸 + 旋转 + fill +
+     * 位移 + 方块实体实例标识)一个独立 renderer/纹理,防止同帧多个方块互相覆盖纹理。
+     *
+     * identityKey 缺省(外部直接构造 [BlockRenderState] 且未给 key)时退化为
+     * 「尺寸 + 旋转 + scale + 位移」粗粒度 key —— 此时 `textureIsReadyToBlit` 恒 false
+     * (key 为 null 不复用),只是同槽位每帧重绘,不会画错。
+     */
+    private fun prepareBlock(entry: BlockRenderState, mc: Minecraft) {
+        val key: Any = entry.identityKey ?: BlockPipFallbackKey(entry.size, entry.rotation, entry.scale, entry.offsetY)
+        val renderer = blockPipRenderers.getOrPut(key) {
+            ComposeBlockRenderer { addElementToMesh(it) }
+        }
+        renderer.markUsedOnThisFrame()
+        renderer.prepare(entry, mc.gameRenderer.featureRenderDispatcher(), 1, entry.color, entry.pose)
+    }
+
+    /** [BlockRenderState.identityKey] 缺省时的粗粒度缓存 key(不含方块状态,见 [prepareBlock])。 */
+    private data class BlockPipFallbackKey(
+        val size: androidx.compose.ui.unit.IntSize,
+        val rotation: org.joml.Quaternionf,
+        val scale: Float,
+        val offsetY: Float,
+    )
 
     private fun addElementToMesh(elementState: GuiElementRenderState) {
         val pipeline = elementState.pipeline()
