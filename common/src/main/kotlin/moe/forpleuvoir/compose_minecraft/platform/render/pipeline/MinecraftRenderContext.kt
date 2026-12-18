@@ -3,6 +3,7 @@ package moe.forpleuvoir.compose_minecraft.platform.render.pipeline
 import androidx.compose.ui.graphics.MinecraftCanvas
 import moe.forpleuvoir.compose_minecraft.platform.render.backend.CommandDispatcher
 import moe.forpleuvoir.compose_minecraft.platform.render.backend.ConnectedLineMerger
+import moe.forpleuvoir.compose_minecraft.platform.render.backend.GeometryCache
 import moe.forpleuvoir.compose_minecraft.platform.render.backend.GuiStateBackend
 import moe.forpleuvoir.compose_minecraft.platform.render.backend.PerspectiveBackend
 
@@ -10,8 +11,7 @@ import moe.forpleuvoir.compose_minecraft.platform.render.backend.PerspectiveBack
  * 渲染入口(起为纯编排层):把 [MinecraftCanvas] 录制的绘制命令分派给各渲染后端。
  *
  * - 2D 命令 → [CommandDispatcher] → [GuiStateBackend](GUI 状态,原 render 2D 分支);
- * - 3D 命令(携带 layer3D)→ [PerspectiveBackend](CPU 顶点透视变换,,原 render3D 搬移),
- *   自成一式,维持 D4 决定:不共享 2D triangleCache;
+ * - 透视命令由 [PerspectiveBackend] 投影，投影前与 2D 共享 [GeometryCache]；
  * - 快照路径(toImageBitmap)由 [GraphicsLayerRasterizer] 经同一 [CommandDispatcher]
  *   分派给 RasterBackend。
  *
@@ -19,33 +19,20 @@ import moe.forpleuvoir.compose_minecraft.platform.render.backend.PerspectiveBack
  */
 internal class MinecraftRenderContext {
 
-    /** 2D 后端实例(跨帧持有:内部 triangleCache 缓存必须保留;sink 每帧设置) */
-    private val guiBackend = GuiStateBackend()
-
-    /** 3D 后端实例(sink 每帧更新,内部 triangleSink 复用) */
-    private var perspectiveBackend: PerspectiveBackend? = null
+    private val geometry = GeometryCache()
+    private val guiBackend = GuiStateBackend(geometry)
+    private val perspectiveBackend = PerspectiveBackend(geometry)
 
     /** 把 [canvas] 中的命令逐条提交到 [sink](像素坐标,场景 1:1 窗口像素) */
     fun render(canvas: MinecraftCanvas, sink: GuiCommandSink) {
         guiBackend.sink = sink
         // 同帧首尾相接的连续 drawLine 先合并为折线(消除逐段 butt 端帽接缝)
         for (command in ConnectedLineMerger.merge(canvas.commands())) {
-            // 3D 命令(图层 rotationX/rotationY,携带行主序含透视的 layer3D)
-            // 走 CPU 顶点透视变换路径(纯色几何 → 屏幕三角形,实心无 AA)。
             if (command.layer3D != null) {
-                perspectiveBackend(sink).render(command)
+                perspectiveBackend.render(command, sink)
                 continue
             }
             CommandDispatcher.dispatch(command, guiBackend)
         }
-    }
-
-    private fun perspectiveBackend(sink: GuiCommandSink): PerspectiveBackend {
-        val existing = perspectiveBackend
-        if (existing != null) {
-            existing.sink = sink
-            return existing
-        }
-        return PerspectiveBackend(sink).also { perspectiveBackend = it }
     }
 }

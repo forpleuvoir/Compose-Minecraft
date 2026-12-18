@@ -8,10 +8,8 @@ import net.minecraft.client.gui.navigation.ScreenRectangle
 import moe.forpleuvoir.compose_minecraft.platform.render.CustomDrawContext
 import moe.forpleuvoir.compose_minecraft.platform.render.MinecraftRenderPlugins
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.ColorEvaluator
-import moe.forpleuvoir.compose_minecraft.platform.render.paint.GradientField
 import moe.forpleuvoir.compose_minecraft.platform.render.paint.toArgb
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.GuiCommandSink
-import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GeometryTessellator
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.GuiTriangleRenderState
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.MinecraftGuiTriangles
 import moe.forpleuvoir.compose_minecraft.platform.render.renderer.MinecraftShadowRenderer
@@ -28,7 +26,6 @@ import net.minecraft.client.renderer.state.gui.GuiTextRenderState
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 import androidx.compose.ui.graphics.MinecraftCanvas.DrawCommand
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.MinecraftRenderContext
 
@@ -36,30 +33,13 @@ import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.MinecraftRende
  * 2D GUI 回放后端(自 `MinecraftRenderContext.render` 2D 分支原样搬移)。
  *
  * 把 [DrawCommand] 提交为 MC 的 GuiElementRenderState(经 [GuiCommandSink]):
- * - 纯色矩形 → [BlitRenderState] 最快路径;其余几何 → [GeometryTessellator] CPU
- *   三角化 → [GuiTriangleRenderState](TRIANGLES pipeline);
- * - 文本 → [GuiTextRenderState];阴影 → [MinecraftShadowRenderer];图片 → blit 纹理;
- * - 三角形缓存([triangleCache],按几何指纹)与输出缓冲复用([triangleSink])
- *   保持原实现(行为零变更, 只搬移)。
- *
- * [sink] 为当前帧提交目标,由 [MinecraftRenderContext]
- * 每帧设置(收集器实例稳定)。
+ * - 纯色矩形直接提交 [BlitRenderState]，其余几何由 [GeometryCache] 提供局部网格。
+ * - 文本经 [GuiTextRenderState] 提交，阴影由 [MinecraftShadowRenderer] 处理。
  */
-internal class GuiStateBackend : GeometryBackend {
+internal class GuiStateBackend(private val geometry: GeometryCache) : GeometryBackend {
 
-    /** 当前帧提交目标(由 MinecraftRenderContext.render 每帧设置) */
+    /** 当前帧提交目标，由 [MinecraftRenderContext] 设置。 */
     internal var sink: GuiCommandSink? = null
-
-    /** 三角化输出缓冲(每帧复用,避免分配) */
-    private val triangleSink = GeometryTessellator.Sink()
-
-    /**
-     * 三角化结果缓存:按「命令几何内容 + aaScale + Paint 参数」指纹复用顶点数组。
-     * 重复图形(相同内容与缩放)命中缓存直接复用,不再每帧重新三角化;
-     * 内容变化(坐标/参数/缩放)指纹随之变化 → 自动失效重建。
-     * 缓存数组被 [GuiTriangleRenderState] 只读共享;膨胀超限时整体清空。
-     */
-    private val triangleCache = HashMap<Long, FloatArray>()
 
     // ── GeometryBackend ─────────────────────────────────────────────────
 
@@ -81,43 +61,7 @@ internal class GuiStateBackend : GeometryBackend {
             )
         } else {
             if (tryHairlineStrokeRect(sink, scissor, cmd.left, cmd.top, cmd.right, cmd.bottom, cmd.paint, cmd.matrix)) return
-            addTriangles(sink, cmd, scissor) { sink ->
-                val shader = cmd.paint.shader
-                if (shader is LinearGradientShaderData && cmd.paint.style == PaintingStyle.Fill) {
-                    val l = cmd.left
-                    val t = cmd.top
-                    val r = cmd.right
-                    val b = cmd.bottom
-                    val segs = (shader.colors.size - 1).coerceIn(1, 32)
-                    val gradDx = shader.to.x - shader.from.x
-                    val gradDy = shader.to.y - shader.from.y
-                    // 沿梯度主方向细分
-                    if (abs(gradDx) >= abs(gradDy)) {
-                        for (i in 0 until segs) {
-                            val x0 = l + (r - l) * i / segs
-                            val x1 = l + (r - l) * (i + 1) / segs
-                            sink.quad(x0, t, x1, t, x1, b, x0, b)
-                        }
-                    } else {
-                        for (i in 0 until segs) {
-                            val y0 = t + (b - t) * i / segs
-                            val y1 = t + (b - t) * (i + 1) / segs
-                            sink.quad(l, y0, r, y0, r, y1, l, y1)
-                        }
-                    }
-                } else {
-                    GeometryTessellator.roundRect(
-                        cmd.left, cmd.top, cmd.right, cmd.bottom,
-                        0f, 0f,
-                        fill = cmd.paint.style == PaintingStyle.Fill,
-                        strokeWidth = cmd.paint.strokeWidth,
-                        sink = sink,
-                        join = cmd.paint.strokeJoin,
-                        miterLimit = cmd.paint.strokeMiterLimit,
-                        pathEffect = cmd.paint.pathEffect,
-                    )
-                }
-            }
+            addTriangles(sink, cmd, scissor)
         }
     }
 
@@ -142,18 +86,7 @@ internal class GuiStateBackend : GeometryBackend {
             if (cmd.radiusX <= 1f && cmd.radiusY <= 1f &&
                 tryHairlineStrokeRect(sink, scissor, cmd.left, cmd.top, cmd.right, cmd.bottom, cmd.paint, cmd.matrix)
             ) return
-            addTriangles(sink, cmd, scissor) { sink ->
-                GeometryTessellator.roundRect(
-                    cmd.left, cmd.top, cmd.right, cmd.bottom,
-                    cmd.radiusX, cmd.radiusY,
-                    fill = cmd.paint.style == PaintingStyle.Fill,
-                    strokeWidth = cmd.paint.strokeWidth,
-                    sink = sink,
-                    join = cmd.paint.strokeJoin,
-                    miterLimit = cmd.paint.strokeMiterLimit,
-                    pathEffect = cmd.paint.pathEffect,
-                )
-            }
+            addTriangles(sink, cmd, scissor)
         }
     }
 
@@ -161,53 +94,21 @@ internal class GuiStateBackend : GeometryBackend {
         val sink = sink ?: return
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.oval(
-                cmd.left, cmd.top, cmd.right, cmd.bottom,
-                fill = cmd.paint.style == PaintingStyle.Fill,
-                strokeWidth = cmd.paint.strokeWidth,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawCircle(cmd: DrawCircleCommand) {
         val sink = sink ?: return
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.circle(
-                cmd.centerX, cmd.centerY, cmd.radius,
-                fill = cmd.paint.style == PaintingStyle.Fill,
-                strokeWidth = cmd.paint.strokeWidth,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawArc(cmd: DrawArcCommand) {
         val sink = sink ?: return
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.arc(
-                cmd.left, cmd.top, cmd.right, cmd.bottom,
-                cmd.startAngle, cmd.sweepAngle, cmd.useCenter,
-                cap = cmd.paint.strokeCap,
-                fill = cmd.paint.style == PaintingStyle.Fill,
-                strokeWidth = cmd.paint.strokeWidth,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawLine(cmd: DrawLineCommand) {
@@ -215,53 +116,21 @@ internal class GuiStateBackend : GeometryBackend {
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
         if (tryHairlineStrokeLine(sink, scissor, cmd)) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.line(
-                cmd.p1x, cmd.p1y, cmd.p2x, cmd.p2y,
-                cmd.paint.strokeWidth,
-                cmd.paint.strokeCap,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawPath(cmd: DrawPathCommand) {
         val sink = sink ?: return
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.path(
-                cmd.segments,
-                fillType = cmd.fillType,
-                fill = cmd.paint.style == PaintingStyle.Fill,
-                strokeWidth = cmd.paint.strokeWidth,
-                cap = cmd.paint.strokeCap,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawPoints(cmd: DrawPointsCommand) {
         val sink = sink ?: return
         val scissor = scissorFor(cmd)
         if (cmd.clip != null && scissor == null) return
-        addTriangles(sink, cmd, scissor) { sink ->
-            GeometryTessellator.points(
-                cmd.pointMode, cmd.points,
-                cmd.paint.strokeWidth,
-                cmd.paint.strokeCap,
-                sink = sink,
-                join = cmd.paint.strokeJoin,
-                miterLimit = cmd.paint.strokeMiterLimit,
-                pathEffect = cmd.paint.pathEffect,
-            )
-        }
+        addTriangles(sink, cmd, scissor)
     }
 
     override fun drawText(cmd: DrawTextCommand) {
@@ -706,52 +575,22 @@ internal class GuiStateBackend : GeometryBackend {
 
     // ── 提交辅助(自 MinecraftRenderContext 原样搬移)────────────────────────
 
-    /**
-     * 三角化一条几何命令并作为 [GuiTriangleRenderState] 提交。
-     * 空几何(三角化结果无顶点)自动跳过;pipeline 首次使用时懒编译。
-     * coverage 的屏幕像素距离按「矩阵最大轴缩放 × guiScale」换算。
-     */
-    private fun addTriangles(
-        sink: GuiCommandSink,
-        command: DrawCommand,
-        scissor: Rect?,
-        tessellate: (GeometryTessellator.Sink) -> Unit,
-    ) {
+    private fun addTriangles(sink: GuiCommandSink, command: DrawCommand, scissor: Rect?) {
         val paint = command.paint ?: return
-        val aaScale = matrixScale(command.matrix)
-        val key = geometryFingerprint(command, paint, aaScale)
-        var vertices = triangleCache[key]
-        if (vertices == null) {
-            triangleSink.aaScale = aaScale
-            // 渐变场:让三角化器感知着色器(径向/扫描需在填充网格内部补采样顶点)
-            triangleSink.gradientField = GradientField.of(paint.shader)
-            triangleSink.clear()
-            tessellate(triangleSink)
-            if (triangleSink.vertexCount < 3) return
-            vertices = triangleSink.toArray()
-            if (triangleCache.size > 1024) triangleCache.clear()
-            triangleCache[key] = vertices
-        }
+        val mesh = geometry.mesh(command) ?: return
         MinecraftGuiTriangles.ensureCompiled()
         BlendPipelines.ensureCompiled()
-        val shader = paint.shader
-        // alpha 作为透明度:按模式解算实际管线(替换/擦除族退化为 SrcOver)与提交颜色
         val blendMode = BlendPipelines.fadeBlendMode(paint.blendMode)
-        val vertexColors: IntArray?
-        if (shader != null) {
-            val colors = ColorEvaluator.gradientVertexColors(shader, vertices, paint.alpha, paint.colorFilter)
-            val faded = IntArray(colors.size)
-            for (i in faded.indices) faded[i] = BlendPipelines.fadeColor(paint.blendMode, colors[i])
-            vertexColors = faded
-        } else {
-            vertexColors = null
-        }
+        val colors = mesh.vertexColors(paint)
+        val vertexColors = if (colors != null && paint.blendMode != BlendMode.SrcOver) {
+            IntArray(colors.size) { BlendPipelines.fadeColor(paint.blendMode, colors[it]) }
+        } else colors
         sink.addElement(
             GuiTriangleRenderState(
                 pose = command.matrix.toMatrix3x2f(),
                 colorArgb = BlendPipelines.fadeColor(paint.blendMode, paint.toArgb()),
                 scissor = scissor?.toScreenRectangle(),
-                vertices = vertices,
+                vertices = mesh.vertices,
                 stroke = paint.style == PaintingStyle.Stroke,
                 blendMode = blendMode,
                 vertexColors = vertexColors,
@@ -941,176 +780,6 @@ internal class GuiStateBackend : GeometryBackend {
             ),
             clip?.toScreenRectangle(),
         )
-    }
-
-    // ── 指纹与矩阵工具(自 MinecraftRenderContext 原样搬移)──────────────────
-
-    /**
-     * 命令几何内容指纹(64 位,碰撞概率 ~2^-64 可忽略):
-     * 遍历命令参数 + aaScale + Paint(style/strokeWidth/strokeCap),
-     * 内容任何变化 → 指纹变化 → 缓存自动失效。
-     */
-    private fun geometryFingerprint(command: DrawCommand, paint: PaintSnapshot, aaScale: Float): Long {
-        var h1 = 1125899906842597L
-        var h2 = 31L
-
-        /**
-         * 字段级 64 位雪崩(splitmix64 的 fmix),再进多项式折叠。
-         *
-         * 折叠 `h1 = h1 * 31 + bits` 对字段位是线性的:不先雪崩时,靠后混入的字段只在
-         * 低位留下差异,坐标近似的不同几何会算出同一个键 —— 缓存命中会取回另一份几何的
-         * 顶点。逐字段雪崩后,键在整个 64 位上互相区分。
-         * 必须在**进入折叠之前**逐字段雪崩:折叠后再雪崩无效(雪崩是双射,不减少重复键)。
-         */
-        fun mixBits(bits: Long) {
-            var z = bits
-            z = (z xor (z ushr 30)) * -0x40A7B892E31B1A47L
-            z = (z xor (z ushr 27)) * -0x6B2FB644ECCEEE15L
-            z = z xor (z ushr 31)
-            h1 = h1 * 31 + z
-            h2 = h2 * 31 + (h1 ushr 1)
-        }
-
-        fun mix(v: Float) = mixBits(v.toRawBits().toLong())
-        fun mix(i: Int) = mixBits(i.toLong())
-        fun mixB(b: Boolean) = mixBits(if (b) 1L else 0L)
-        mix(aaScale)
-        mix(if (paint.style == PaintingStyle.Fill) 0 else 1)
-        mix(paint.strokeWidth)
-        mix(
-            when (paint.strokeCap) {
-                StrokeCap.Butt   -> 0
-                StrokeCap.Round  -> 1
-                StrokeCap.Square -> 2
-                else             -> 0
-            }
-        )
-        // 渐变类型影响 DrawRectCommand 的三角化策略(Linear 走条带细分,
-        // Radial/Sweep 走网格细分),必须进缓存指纹,否则同一矩形换 brush
-        // 时会复用错误的顶点几何 → 渲染「乱七八糟」。
-        mix(
-            when (paint.shader) {
-                null -> 0
-                is LinearGradientShaderData  -> 1
-                is RadialGradientShaderData  -> 2
-                is SweepGradientShaderData   -> 3
-                else                         -> 4
-            }
-        )
-        // 渐变**参数**同样影响三角化:Sink.gradientField 决定填充网格沿哪些等值线切分、
-        // 细分到多细(径向看 center/radius/stops,扫描看 center/stops)。只混类型会让
-        // 「同一路径换一组同类型 brush」命中同一份顶点几何 → 渐变错位。
-        when (val shader = paint.shader) {
-            is RadialGradientShaderData -> {
-                mix(shader.center.x); mix(shader.center.y); mix(shader.radius)
-                mix(
-                    when (shader.tileMode) {
-                        TileMode.Clamp    -> 0
-                        TileMode.Repeated -> 1
-                        TileMode.Mirror   -> 2
-                        TileMode.Decal    -> 3
-                        else              -> 4
-                    }
-                )
-                mix(shader.colors.size)
-                shader.colorStops?.let { for (v in it) mix(v) }
-            }
-
-            is SweepGradientShaderData  -> {
-                mix(shader.center.x); mix(shader.center.y)
-                mix(shader.colors.size)
-                shader.colorStops?.let { for (v in it) mix(v) }
-            }
-
-            else                        -> Unit
-        }
-        // join/miter/pathEffect 影响描边几何,必须进指纹
-        mix(
-            when (paint.strokeJoin) {
-                StrokeJoin.Miter -> 0
-                StrokeJoin.Round -> 1
-                StrokeJoin.Bevel -> 2
-                else             -> 0
-            }
-        )
-        mix(paint.strokeMiterLimit)
-        when (val effect = paint.pathEffect) {
-            null                 -> mix(0)
-            is DashPathEffect    -> {
-                mix(1)
-                mix(effect.phase)
-                for (v in effect.normalized) mix(v)
-            }
-
-            is CornerPathEffect  -> {
-                mix(2)
-                mix(effect.radius)
-            }
-
-            else                 -> mix(3)
-        }
-        when (command) {
-            is DrawCircleCommand    -> {
-                mix(1); mix(command.centerX); mix(command.centerY); mix(command.radius)
-            }
-
-            is DrawOvalCommand      -> {
-                mix(2); mix(command.left); mix(command.top); mix(command.right); mix(command.bottom)
-            }
-
-            is DrawArcCommand       -> {
-                mix(3); mix(command.left); mix(command.top); mix(command.right); mix(command.bottom)
-                mix(command.startAngle); mix(command.sweepAngle); mixB(command.useCenter)
-            }
-
-            is DrawRoundRectCommand -> {
-                mix(4); mix(command.left); mix(command.top); mix(command.right); mix(command.bottom)
-                mix(command.radiusX); mix(command.radiusY)
-            }
-
-            is DrawLineCommand      -> {
-                mix(5); mix(command.p1x); mix(command.p1y); mix(command.p2x); mix(command.p2y)
-            }
-
-            is DrawPathCommand      -> {
-                mix(6)
-                mixB(command.fillType == PathFillType.EvenOdd)
-                for (seg in command.segments) {
-                    mix(seg.type.ordinal)
-                    mix(seg.points.size)
-                    for (v in seg.points) mix(v)
-                }
-            }
-
-            is DrawPointsCommand    -> {
-                mix(7)
-                mix(
-                    when (command.pointMode) {
-                        PointMode.Points  -> 0
-                        PointMode.Lines   -> 1
-                        PointMode.Polygon -> 2
-                        else              -> 0
-                    }
-                )
-                for (p in command.points) {
-                    mix(p.x); mix(p.y)
-                }
-            }
-
-            is DrawRectCommand      -> {
-                mix(8); mix(command.left); mix(command.top); mix(command.right); mix(command.bottom)
-            }
-
-            else                    -> return 0L // 不缓存(非三角化命令)
-        }
-        return (h1 shl 1) xor h2
-    }
-
-    /** 命令矩阵(列主序 4x4)2D 部分的最大轴缩放 */
-    private fun matrixScale(m: FloatArray): Float {
-        val scaleX = sqrt(m[0] * m[0] + m[1] * m[1])
-        val scaleY = sqrt(m[4] * m[4] + m[5] * m[5])
-        return max(scaleX, scaleY)
     }
 
     private companion object {

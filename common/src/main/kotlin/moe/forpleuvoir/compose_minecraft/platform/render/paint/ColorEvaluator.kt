@@ -29,6 +29,9 @@ import kotlin.math.sqrt
  *   [Color.toArgb]（roundToInt）实现不同，各自保留原样。
  */
 internal object ColorEvaluator {
+    private const val SAMPLE_BITS = 7
+    private const val SAMPLE_SLOTS = 1 shl SAMPLE_BITS
+    private const val HASH_MULTIPLIER = -1640531527 // 0x9E3779B9，乘法散列后取高位
 
     fun scaleAlpha(argb: Int, alpha: Float): Int {
         if (alpha >= 1f) return argb
@@ -153,9 +156,26 @@ internal object ColorEvaluator {
             }
 
             is RadialGradientShaderData -> {
+                // 同一网格内共用顶点的三角形使用同一采样结果。哈希只定位候选，
+                // 坐标两个分量的原始位都相同时才复用，冲突时仍按原始坐标计算。
+                val recent = if (vc >= SAMPLE_SLOTS) IntArray(SAMPLE_SLOTS) else null
                 for (i in 0 until vc) {
                     val vx = vertices[i * 3]
                     val vy = vertices[i * 3 + 1]
+                    if (recent != null) {
+                        val xBits = vx.toRawBits()
+                        val yBits = vy.toRawBits()
+                        val slot = ((31 * xBits + yBits) * HASH_MULTIPLIER) ushr (Int.SIZE_BITS - SAMPLE_BITS)
+                        val previous = recent[slot] - 1
+                        if (previous >= 0 &&
+                            vertices[previous * 3].toRawBits() == xBits &&
+                            vertices[previous * 3 + 1].toRawBits() == yBits
+                        ) {
+                            colors[i] = colors[previous]
+                            continue
+                        }
+                        recent[slot] = i + 1
+                    }
                     val dx = vx - shader.center.x
                     val dy = vy - shader.center.y
                     val t = sqrt(dx * dx + dy * dy) / shader.radius.coerceAtLeast(1e-6f)

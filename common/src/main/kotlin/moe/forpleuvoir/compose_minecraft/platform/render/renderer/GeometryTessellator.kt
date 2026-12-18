@@ -867,6 +867,8 @@ internal object GeometryTessellator {
             return (best * sink.aaScale).coerceAtLeast(1.5f)
         }
 
+        // 相邻三角形共用内轮廓顶点，各点到原始轮廓的距离只取决于坐标和本次缩放。
+        val coverage = FloatArray(m) { i -> trueDist(inner[i * 2], inner[i * 2 + 1]) }
         if (isConvex(inner, m)) {
             var ccx = 0f
             var ccy = 0f
@@ -881,33 +883,19 @@ internal object GeometryTessellator {
                 val j = (i + 1) % m
                 emitFillTriangle(
                     sink,
-                    inner[i * 2], inner[i * 2 + 1], trueDist(inner[i * 2], inner[i * 2 + 1]),
-                    inner[j * 2], inner[j * 2 + 1], trueDist(inner[j * 2], inner[j * 2 + 1]),
+                    inner[i * 2], inner[i * 2 + 1], coverage[i],
+                    inner[j * 2], inner[j * 2 + 1], coverage[j],
                     ccx, ccy, dc,
                 )
             }
         } else {
-            earClipInner(inner, m, orig, on, sink)
+            earClipInner(inner, coverage, if (innerArea >= 0f) 1 else -1, sink)
         }
     }
 
-    /** 内缩轮廓(凹)耳切填充:顶点 coverage = 到原始轮廓真距离(≥ 1.5px 饱和,无视觉兜底垃圾) */
-    private fun earClipInner(inner: FloatArray, m: Int, orig: FloatArray, on: Int, sink: Sink) {
-        val innerArea = signedArea2(inner, m)
-        val orientation = if (innerArea >= 0f) 1 else -1
-
-        fun trueDist(x: Float, y: Float): Float {
-            var best = Float.MAX_VALUE
-            for (i in 0 until on) {
-                val j = (i + 1) % on
-                val d = distToSegment(x, y, orig[i * 2], orig[i * 2 + 1], orig[j * 2], orig[j * 2 + 1])
-                if (d < best) best = d
-            }
-            // coverage 钳制到过渡带宽度(1.5px):内缩点恒在轮廓内侧 ≥ |d|,
-            // 偏移异常时也不产生低于带的 coverage
-            return (best * sink.aaScale).coerceAtLeast(1.5f)
-        }
-
+    /** 凹轮廓耳切时通过原始索引读取覆盖值。 */
+    private fun earClipInner(inner: FloatArray, coverage: FloatArray, orientation: Int, sink: Sink) {
+        val m = coverage.size
         val xs = FloatArray(m)
         val ys = FloatArray(m)
         for (i in 0 until m) {
@@ -930,9 +918,9 @@ internal object GeometryTessellator {
             if (isEar(a, b, c, orientation, xs, ys, next, remaining)) {
                 emitFillTriangle(
                     sink,
-                    xs[a], ys[a], trueDist(xs[a], ys[a]),
-                    xs[b], ys[b], trueDist(xs[b], ys[b]),
-                    xs[c], ys[c], trueDist(xs[c], ys[c]),
+                    xs[a], ys[a], coverage[a],
+                    xs[b], ys[b], coverage[b],
+                    xs[c], ys[c], coverage[c],
                 )
                 next[a] = c
                 prev[c] = a
@@ -949,9 +937,9 @@ internal object GeometryTessellator {
             val c = next[idx]
             emitFillTriangle(
                 sink,
-                xs[a], ys[a], trueDist(xs[a], ys[a]),
-                xs[b], ys[b], trueDist(xs[b], ys[b]),
-                xs[c], ys[c], trueDist(xs[c], ys[c]),
+                xs[a], ys[a], coverage[a],
+                xs[b], ys[b], coverage[b],
+                xs[c], ys[c], coverage[c],
             )
             next[a] = c
             prev[c] = a
