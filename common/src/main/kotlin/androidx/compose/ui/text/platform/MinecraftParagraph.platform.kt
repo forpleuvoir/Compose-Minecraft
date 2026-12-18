@@ -33,6 +33,7 @@ import androidx.compose.ui.text.Paragraph
 import androidx.compose.ui.text.ParagraphIntrinsics
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -47,6 +48,7 @@ import kotlin.math.ceil
 import moe.forpleuvoir.compose_minecraft.platform.render.text.FontResolver
 import moe.forpleuvoir.compose_minecraft.platform.render.text.ResolvedFont
 import moe.forpleuvoir.compose_minecraft.platform.ui.text.fontOriginal
+import moe.forpleuvoir.compose_minecraft.platform.ui.text.toStyleSegments
 import moe.forpleuvoir.compose_minecraft.platform.ui.text.withColor
 import net.minecraft.network.chat.Style
 
@@ -59,7 +61,7 @@ import net.minecraft.network.chat.Style
 // - 光标/命中/词界位置用**前缀精确宽度** Font.width(前缀)(同 EditBox.getScreenX);
 // - 命中测试用 Font.plainSubstrByWidth(同 EditBox.findClickedPositionInText);
 // - 水平滚动恢复原版 ScrollState 模型(displayPos 截断已移除, 修复);
-// - 富文本(AnnotatedString 多 SpanStyle)第一版不做,只支持统一 [Style]。
+// - 富文本:显式段列表与 AnnotatedString 的 SpanStyle 注解统一为全覆盖 [StyleSegment]。
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** 一行文本的布局结果(行盒/基线 = 行内字符绑定字体的最大自然度量) */
@@ -452,17 +454,32 @@ internal class MinecraftTextLayout(
 internal class MinecraftParagraphIntrinsics(
     val text: String,
     internal val style: Style,
-    private val annotations: List<AnnotatedString.Range<out AnnotatedString.Annotation>>,
+    annotations: List<AnnotatedString.Range<out AnnotatedString.Annotation>>,
     placeholders: List<AnnotatedString.Range<Placeholder>>,
     private val density: Density,
     private val fontFamilyResolver: FontFamily.Resolver,
-    /** 平台适配点:MC Component 展平后的多段样式;空 = 单样式(旧行为)。 */
-    internal val segments: List<StyleSegment> = emptyList(),
+    /** 平台适配点:显式段列表(Component 展平 / BasicText 预计算);空 = 由 [annotations] 中的 SpanStyle 派生。 */
+    initialSegments: List<StyleSegment> = emptyList(),
     /** 平台适配点:文本缩放(1f = 原样;布局尺寸与字形矩阵同步缩放)。 */
     internal val scale: Float = 1f,
     /** 平台适配点:段落水平对齐(布局端按行宽计算起点偏移;见 [MinecraftParagraph.lineX])。 */
     internal val textAlign: TextAlign = TextAlign.Unspecified,
 ) : ParagraphIntrinsics {
+    /**
+     * 平台适配点(富文本):布局与绘制共用的全覆盖段列表。
+     * `initialSegments` 非空时直接使用;空时取 `annotations` 中 item 为 [SpanStyle] 的区间,
+     * 按 [style] 逐属性叠加切分为段。无 SpanStyle 时为空列表(单样式路径)。
+     */
+    internal val segments: List<StyleSegment> =
+        initialSegments.ifEmpty {
+            annotations
+                .mapNotNull { range ->
+                    val item = range.item
+                    if (item is SpanStyle) AnnotatedString.Range(item, range.start, range.end) else null
+                }
+                .toStyleSegments(text, style)
+        }
+
     val textDirection: ResolvedTextDirection = ResolvedTextDirection.Ltr
 
     /**
@@ -1252,7 +1269,7 @@ internal fun ActualParagraph(
         placeholders = placeholders,
         density = density,
         fontFamilyResolver = fontFamilyResolver,
-        segments = segments,
+        initialSegments = segments,
         scale = scale,
         textAlign = textAlign,
     ),
@@ -1293,7 +1310,7 @@ internal fun ActualParagraphIntrinsics(
     placeholders = placeholders,
     density = density,
     fontFamilyResolver = fontFamilyResolver,
-    segments = segments,
+    initialSegments = segments,
     scale = scale,
     textAlign = textAlign,
 )

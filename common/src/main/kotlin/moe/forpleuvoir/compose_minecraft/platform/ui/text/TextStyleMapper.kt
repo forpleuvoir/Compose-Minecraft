@@ -238,8 +238,8 @@ fun Style.toTextStyle(): TextStyle {
 /**
  * 段级映射(富文本):把 [SpanStyle] 增量应用到基础 MC [Style]。
  * 规则与 [TextStyle.toPlatformData] 的 mcStyle 构建一致(color/bold/italic/
- * decoration/platformStyle),**不含字号** —— 段级字号暂不参与布局
- * (布局统一 base scale,文档标注)。
+ * decoration/platformStyle),**不含字号** —— 段级字号由 [StyleSegment.fontSizeSp]
+ * 单独携带(布局与绘制共用该字号)。
  */
 fun SpanStyle.toMcStyle(base: Style): Style {
     var s = base
@@ -273,15 +273,31 @@ fun SpanStyle.toMcStyle(base: Style): Style {
  * 富文本:把 [AnnotatedString] 的 spanStyles(Compose 段样式)切分为
  * **全覆盖**的 [StyleSegment] 列表 —— 段间无样式覆盖的文本用 [baseStyle],
  * 满足渲染端 recordSegmentedTextDraw 的段覆盖要求(它只兜底行尾)。
- * 优先级:同一区间被多个 span 覆盖时,后声明者优先(与官方注解合并语义一致)。
+ * 无 span 时返回单段(整段 [baseStyle]);坐标覆盖整段文本。
  */
 fun AnnotatedString.toStyleSegments(baseStyle: Style): List<StyleSegment> {
     if (spanStyles.isEmpty()) return listOf(StyleSegment(baseStyle, text))
+    return spanStyles.toStyleSegments(text, baseStyle)
+}
+
+/**
+ * 富文本:把 span 样式区间列表切分为 **全覆盖** 的 [StyleSegment] 列表 ——
+ * 段间无样式覆盖的文本用 [baseStyle]。同一字符被多个 span 覆盖时按列表顺序
+ * 逐属性叠加到 [baseStyle] 上:后声明 span 的已指定属性覆盖先前的值,未指定
+ * 属性保留先前结果(与官方 SpanStyle 合并语义一致)。
+ *
+ * 区间边界按 [text] 长度裁剪;空列表返回空列表(调用方走单一 [baseStyle] 路径)。
+ */
+fun List<AnnotatedString.Range<SpanStyle>>.toStyleSegments(
+    text: String,
+    baseStyle: Style,
+): List<StyleSegment> {
+    if (isEmpty()) return emptyList()
     // 边界点:0 + 全部 span 的 start/end + length(sortedSet 去重)
     val bounds = sortedSetOf<Int>()
     bounds.add(0)
     bounds.add(text.length)
-    for (range in spanStyles) {
+    forEach { range ->
         bounds.add(range.start.coerceIn(0, text.length))
         bounds.add(range.end.coerceIn(0, text.length))
     }
@@ -293,12 +309,12 @@ fun AnnotatedString.toStyleSegments(baseStyle: Style): List<StyleSegment> {
         if (end <= start) continue
         var segStyle = baseStyle
         var fontSizeSp: Float? = null
-        for (range in spanStyles) {
+        forEach { range ->
             if (range.start <= start && end <= range.end) {
-                segStyle = range.item.toMcStyle(baseStyle)
+                segStyle = range.item.toMcStyle(segStyle)
                 // 平台适配点(段级字号):携带 span 的 fontSize(仅 sp;em 平台不支持,忽略)
                 val fs = range.item.fontSize
-                if (fs != null && fs.isSp) fontSizeSp = fs.value
+                if (fs.isSp) fontSizeSp = fs.value
             }
         }
         result.add(StyleSegment(segStyle, text.substring(start, end), fontSizeSp))
