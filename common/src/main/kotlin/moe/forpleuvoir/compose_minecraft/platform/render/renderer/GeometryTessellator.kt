@@ -220,6 +220,56 @@ internal object GeometryTessellator {
         return dist(px, py, ax + dx * tc, ay + dy * tc)
     }
 
+    // ── 数值退化边(统一判据)──────────────────────────────────────────────
+
+    /** 退化边阈值:边长不超过两端坐标 float 分辨率的该倍数。 */
+    private const val DEGENERATE_EDGE_ULPS = 16f
+
+    /**
+     * 数值退化边判据(本文件唯一口径):边长 [len] 不超过两端坐标 float 分辨率的
+     * [DEGENERATE_EDGE_ULPS] 倍时,边向量由舍入误差主导,归一化出的方向没有意义。
+     *
+     * 消费方:[flatten](零长度 lineTo 不入点)、[simplifyPolygon](重复点剔除)、
+     * [offsetPolygon](退化边不推导法线,顶点改用相邻可用边的法线)、
+     * [strokeBand](退化边剔除,顶点不再断开相邻真实边)、
+     * [strokeRing] / [roundCorners] / points 折线(重复点剔除)。
+     * 阈值处归一化方向的相对误差上界约 √2/16 ≈ 9%,按 1.5px 过渡带折算偏移误差 < 0.15px。
+     */
+    private fun isDegenerateEdge(ax: Float, ay: Float, bx: Float, by: Float, len: Float): Boolean {
+        val resolution = maxOf(Math.ulp(ax), Math.ulp(ay), Math.ulp(bx), Math.ulp(by))
+        return len <= DEGENERATE_EDGE_ULPS * resolution
+    }
+
+    /** [isDegenerateEdge] 的免长度重载(边长由 [dist] 现算)。 */
+    private fun isDegenerateEdge(ax: Float, ay: Float, bx: Float, by: Float): Boolean =
+        isDegenerateEdge(ax, ay, bx, by, dist(ax, ay, bx, by))
+
+    /**
+     * 剔除退化边:与前一个保留点数值重合的顶点不入列;[closed] 时与首点重合的末点也不入列。
+     * 退化边不构成方向,保留它会让相邻两条真实边在顶点处断开(偏移 / 描边法线缺失)。
+     */
+    private fun dropDegenerateVertices(ptsIn: FloatArray, closed: Boolean): FloatArray {
+        val n = ptsIn.size / 2
+        if (n < 2) return ptsIn
+        val kept = ArrayList<Float>(ptsIn.size)
+        kept.add(ptsIn[0])
+        kept.add(ptsIn[1])
+        for (i in 1 until n) {
+            val x = ptsIn[i * 2]
+            val y = ptsIn[i * 2 + 1]
+            val m = kept.size
+            if (isDegenerateEdge(x, y, kept[m - 2], kept[m - 1])) continue
+            kept.add(x)
+            kept.add(y)
+        }
+        val m = kept.size
+        if (closed && m >= 6 && isDegenerateEdge(kept[0], kept[1], kept[m - 2], kept[m - 1])) {
+            kept.removeAt(m - 1)
+            kept.removeAt(m - 2)
+        }
+        return if (kept.size == ptsIn.size) ptsIn else kept.toFloatArray()
+    }
+
     // ── 近共线简化 ────────────────────────────────────────────────────────
 
     /**
@@ -237,12 +287,14 @@ internal object GeometryTessellator {
         // 首尾重复点剔除(闭合路径;三角形等小多边形也必须处理 ——
         // 否则 fillPolygon 把重复顶点当独立点,产生零长度边 → 退化三角形
         // + 角部楔形,coverage 场混乱,如三角形底边左端异常)
-        if (n >= 3 && dist(pts[0], pts[1], pts[(n - 1) * 2], pts[(n - 1) * 2 + 1]) < 1e-4f) {
+        if (n >= 3 && isDegenerateEdge(pts[0], pts[1], pts[(n - 1) * 2], pts[(n - 1) * 2 + 1])) {
             n--
         }
         if (n < 3) return pts
         if (n < 6) {
-            return if (n == pts.size / 2) pts else pts.copyOf(n * 2)
+            // 小多边形:不做共线简化,仅剔除连续重复点(退化边)
+            val kept = dropDegenerateVertices(pts, true)
+            return if (kept.size >= 6) kept else pts
         }
         val eps = 0.15f / aaScale
         val outX = ArrayList<Float>(n)
@@ -254,7 +306,7 @@ internal object GeometryTessellator {
             if (outX.isNotEmpty()) {
                 val lx = outX[outX.size - 1]
                 val ly = outY[outY.size - 1]
-                if (dist(ix, iy, lx, ly) < 1e-4f) {
+                if (isDegenerateEdge(ix, iy, lx, ly)) {
                     i++
                     continue
                 }
@@ -294,7 +346,7 @@ internal object GeometryTessellator {
             val fy = outY[0]
             val lx = outX[outX.size - 1]
             val ly = outY[outY.size - 1]
-            if (dist(fx, fy, lx, ly) < 1e-4f) {
+            if (isDegenerateEdge(fx, fy, lx, ly)) {
                 outX.removeAt(outX.size - 1)
                 outY.removeAt(outY.size - 1)
             }
@@ -341,7 +393,8 @@ internal object GeometryTessellator {
             var dx = pts[j * 2] - pts[i * 2]
             var dy = pts[j * 2 + 1] - pts[i * 2 + 1]
             val len = sqrt(dx * dx + dy * dy)
-            if (len < 1e-6f) continue
+            // 退化边不推导法线(方向无意义);其两端顶点改用相邻可用边的法线
+            if (isDegenerateEdge(pts[i * 2], pts[i * 2 + 1], pts[j * 2], pts[j * 2 + 1], len)) continue
             dx /= len
             dy /= len
             ex[i] = dx
@@ -349,44 +402,63 @@ internal object GeometryTessellator {
             nx[i] = dy * orientation
             ny[i] = -dx * orientation
         }
+        val ad = abs(d)
         for (i in 0 until n) {
             val prev = (i - 1 + n) % n
             val cross = ex[prev] * ey[i] - ey[prev] * ex[i]
+            val px = pts[i * 2]
+            val py = pts[i * 2 + 1]
+            var ix = Float.NaN
+            var iy = Float.NaN
             if (cross * orientation > 0.01f && abs(cross) > 1e-4f) {
                 // 凸顶点:miter 交点
                 val ppx = pts[prev * 2] + nx[prev] * d
                 val ppy = pts[prev * 2 + 1] + ny[prev] * d
-                val pix = pts[i * 2] + nx[i] * d
-                val piy = pts[i * 2 + 1] + ny[i] * d
+                val pix = px + nx[i] * d
+                val piy = py + ny[i] * d
                 val s = ((pix - ppx) * ey[i] - (piy - ppy) * ex[i]) / cross
-                var ix = ppx + ex[prev] * s
-                var iy = ppy + ey[prev] * s
+                ix = ppx + ex[prev] * s
+                iy = ppy + ey[prev] * s
                 // 尖角钳制:交点距顶点过远 → 沿交点方向截断。
                 // ⚠ 不能钳到 |d|:角平分线方向与边夹角 θ/2,垂距 = 深度×sin(θ/2),
                 // 钳到 |d| 会让角部外扩/内缩带垂距不足(如 53° 角垂距仅 0.67px)
                 // → 底边两端过渡带断层(___ 阶梯)。2.5|d| 保持垂距 ≥ |d|(过渡带完整)。
-                val ox = ix - pts[i * 2]
-                val oy = iy - pts[i * 2 + 1]
+                val ox = ix - px
+                val oy = iy - py
                 val od = sqrt(ox * ox + oy * oy)
-                val limit = 2.5f * abs(d)
+                val limit = 2.5f * ad
                 if (od > limit && od > 1e-6f) {
-                    ix = pts[i * 2] + ox / od * limit
-                    iy = pts[i * 2 + 1] + oy / od * limit
+                    ix = px + ox / od * limit
+                    iy = py + oy / od * limit
                 }
-                out[i * 2] = ix
-                out[i * 2 + 1] = iy
             } else {
                 // 凹顶点 / 近共线:角平分线(法线平均)平移 d
-                var mx = nx[prev] + nx[i]
-                var my = ny[prev] + ny[i]
+                val mx = nx[prev] + nx[i]
+                val my = ny[prev] + ny[i]
                 val ml = sqrt(mx * mx + my * my)
-                if (ml < 1e-6f) {
-                    mx = nx[i]
-                    my = ny[i]
+                if (ml > 1e-6f) {
+                    ix = px + mx / ml * d
+                    iy = py + my / ml * d
                 }
-                out[i * 2] = pts[i * 2] + mx / ml * d
-                out[i * 2 + 1] = pts[i * 2 + 1] + my / ml * d
             }
+            // 不变量:偏移点距原顶点 ∈ [|d|, 2.5|d|](miter 钳制上限)。两条邻边法线都缺失或
+            // 互相抵消时上面的结果为 NaN,回退为「最近的可用边法线平移 d」。
+            val offX = ix - px
+            val offY = iy - py
+            val offLen = sqrt(offX * offX + offY * offY)
+            if (!offLen.isFinite() || offLen < ad * 0.999f || offLen > ad * 2.5f * 1.001f) {
+                var k = prev
+                var guard = 0
+                while (guard++ < n && nx[k] == 0f && ny[k] == 0f) k = (k - 1 + n) % n
+                if (nx[k] == 0f && ny[k] == 0f) {
+                    k = i
+                    while (guard++ < 2 * n && nx[k] == 0f && ny[k] == 0f) k = (k + 1) % n
+                }
+                ix = px + nx[k] * d
+                iy = py + ny[k] * d
+            }
+            out[i * 2] = ix
+            out[i * 2 + 1] = iy
         }
         return out
     }
@@ -641,7 +713,9 @@ internal object GeometryTessellator {
                 val d = distToSegment(x, y, orig[i * 2], orig[i * 2 + 1], orig[j * 2], orig[j * 2 + 1])
                 if (d < best) best = d
             }
-            return best * sink.aaScale
+            // coverage 钳制到过渡带宽度(1.5px):内缩点恒在轮廓内侧 ≥ |d|,
+            // 偏移异常时也不产生低于带的 coverage
+            return (best * sink.aaScale).coerceAtLeast(1.5f)
         }
 
         if (isConvex(inner, m)) {
@@ -680,7 +754,9 @@ internal object GeometryTessellator {
                 val d = distToSegment(x, y, orig[i * 2], orig[i * 2 + 1], orig[j * 2], orig[j * 2 + 1])
                 if (d < best) best = d
             }
-            return best * sink.aaScale
+            // coverage 钳制到过渡带宽度(1.5px):内缩点恒在轮廓内侧 ≥ |d|,
+            // 偏移异常时也不产生低于带的 coverage
+            return (best * sink.aaScale).coerceAtLeast(1.5f)
         }
 
         val xs = FloatArray(m)
@@ -800,7 +876,9 @@ internal object GeometryTessellator {
                 val d = distToSegment(x, y, orig[i * 2], orig[i * 2 + 1], orig[j * 2], orig[j * 2 + 1])
                 if (d < best) best = d
             }
-            return best * sink.aaScale * norm
+            // coverage 钳制到内缩带宽度(1.5px × norm):内缩点恒在轮廓内侧 ≥ |d|,
+            // 偏移异常时也不产生低于带的 coverage
+            return (best * sink.aaScale * norm).coerceAtLeast(1.5f * norm)
         }
 
         if (isConvex(inner, m)) {
@@ -838,7 +916,9 @@ internal object GeometryTessellator {
                 val d = distToSegment(x, y, orig[i * 2], orig[i * 2 + 1], orig[j * 2], orig[j * 2 + 1])
                 if (d < best) best = d
             }
-            return best * sink.aaScale * norm
+            // coverage 钳制到内缩带宽度(1.5px × norm):内缩点恒在轮廓内侧 ≥ |d|,
+            // 偏移异常时也不产生低于带的 coverage
+            return (best * sink.aaScale * norm).coerceAtLeast(1.5f * norm)
         }
 
         val xs = FloatArray(m)
@@ -1247,7 +1327,7 @@ internal object GeometryTessellator {
         // 闭合路径首尾重复点(flatten Close 补齐)去掉末点,避免零长度闭合边
         var pts = ptsIn
         if (closed && ptsIn.size >= 6 &&
-            dist(ptsIn[0], ptsIn[1], ptsIn[ptsIn.size - 2], ptsIn[ptsIn.size - 1]) < 1e-4f
+            isDegenerateEdge(ptsIn[0], ptsIn[1], ptsIn[ptsIn.size - 2], ptsIn[ptsIn.size - 1])
         ) {
             pts = ptsIn.copyOf(ptsIn.size - 2)
         }
@@ -1268,13 +1348,14 @@ internal object GeometryTessellator {
 
     /**
      * 轮廓带展开(任意折线,[join] 拐角样式,闭合路径无端帽,开放路径按 [cap] 端帽)。
-     * [pts] 为 [x, y] 平铺中心线顶点。
+     * [ptsIn] 为 [x, y] 平铺中心线顶点。
      */
     private fun strokeBand(
-        pts: FloatArray, closed: Boolean, strokeWidth: Float,
+        ptsIn: FloatArray, closed: Boolean, strokeWidth: Float,
         cap: StrokeCap, join: StrokeJoin, miterLimit: Float,
         sink: Sink,
     ) {
+        val pts = dropDegenerateVertices(ptsIn, closed)
         val n = pts.size / 2
         if (n < 2) return
         val h = effectiveWidth(strokeWidth) / 2f
@@ -1290,7 +1371,7 @@ internal object GeometryTessellator {
             val dx = pts[j * 2] - pts[i * 2]
             val dy = pts[j * 2 + 1] - pts[i * 2 + 1]
             val len = sqrt(dx * dx + dy * dy)
-            if (len > 1e-6f) {
+            if (!isDegenerateEdge(pts[i * 2], pts[i * 2 + 1], pts[j * 2], pts[j * 2 + 1], len)) {
                 nx[i] = -dy / len
                 ny[i] = dx / len
             }
@@ -1495,7 +1576,7 @@ internal object GeometryTessellator {
 
         fun append(x: Float, y: Float) {
             val m = out.size / 2
-            if (m > 0 && dist(out[(m - 1) * 2], out[(m - 1) * 2 + 1], x, y) < 1e-4f) return
+            if (m > 0 && isDegenerateEdge(out[(m - 1) * 2], out[(m - 1) * 2 + 1], x, y)) return
             out.add(x)
             out.add(y)
         }
@@ -1920,7 +2001,7 @@ internal object GeometryTessellator {
                 for (p in points) {
                     val px = lastX
                     val py = lastY
-                    if (px == null || py == null || dist(px, py, p.x, p.y) > 1e-4f) {
+                    if (px == null || py == null || !isDegenerateEdge(px, py, p.x, p.y)) {
                         pts.add(p.x)
                         pts.add(p.y)
                         lastX = p.x
@@ -1993,7 +2074,7 @@ internal object GeometryTessellator {
                     // 否则描边带会出现零长度段 → 段方向归一化得到 NaN 法线。
                     // (arcTo(forceMoveTo=false) 会补一条「当前点 → 弧起点」的连接线段,
                     //  圆角切点首尾相接时它就是零长度的。)
-                    if (dist(lastX, lastY, p[0], p[1]) > 1e-4f) {
+                    if (!isDegenerateEdge(lastX, lastY, p[0], p[1])) {
                         lastX = p[0]; lastY = p[1]
                         current.add(lastX); current.add(lastY)
                     }
