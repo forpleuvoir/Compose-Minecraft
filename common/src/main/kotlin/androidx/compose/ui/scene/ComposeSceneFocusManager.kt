@@ -16,6 +16,7 @@
 
 package androidx.compose.ui.scene
 
+import androidx.compose.runtime.CompositionLocal
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
@@ -24,6 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.node.requireLayoutCoordinates
+import androidx.compose.ui.node.requireLayoutNode
 
 /**
  * The extension of [FocusManager] to manage focus within a [ComposeScene].
@@ -38,6 +40,13 @@ class ComposeSceneFocusManager internal constructor(
      */
     val hasFocus: Boolean get() = focusOwner().rootState.hasFocus
 
+    // Minecraft 平台适配点：场景级预编辑框采用当前焦点所在子树的呈现样式。
+    internal fun <T> focusedValueOf(local: CompositionLocal<T>): T? {
+        val target = focusOwner().activeFocusTargetNode ?: return null
+        if (!target.node.isAttached) return null
+        return target.requireLayoutNode().compositionLocalMap[local]
+    }
+
     private inline fun <T> measureAndLayoutThen(request: () -> T): T {
         measureAndLayout()
         return request()
@@ -48,6 +57,7 @@ class ComposeSceneFocusManager internal constructor(
      * @param afterLayout If true, the coordinates are calculated after a layout pass.
      * Otherwise, returns current coordinates.
      */
+    @Suppress("unused") // Compose Scene API
     fun getFocusRect(afterLayout: Boolean): Rect? = if (afterLayout) {
         measureAndLayoutThen { focusOwner().getFocusRect() }
     } else {
@@ -61,6 +71,7 @@ class ComposeSceneFocusManager internal constructor(
      * - We are at the end of the scene and are asked to move forward
      * - We are at the beginning of the scene and are asked to move backward
      */
+    @Suppress("unused") // Compose Scene API
     fun takeFocus(focusDirection: FocusDirection): Boolean = measureAndLayoutThen {
         return focusOwner().takeFocus(focusDirection, previouslyFocusedRect = null)
     }
@@ -68,6 +79,7 @@ class ComposeSceneFocusManager internal constructor(
     /**
      * Release focus from [ComposeScene].
      */
+    @Suppress("unused") // Compose Scene API
     fun releaseFocus() = measureAndLayoutThen { focusOwner().releaseFocus() }
 
     /**

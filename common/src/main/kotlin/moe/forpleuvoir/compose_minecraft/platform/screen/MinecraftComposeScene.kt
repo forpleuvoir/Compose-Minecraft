@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.MinecraftCanvas
 import androidx.compose.ui.input.key.KeyEvent
@@ -30,6 +29,8 @@ import moe.forpleuvoir.compose_minecraft.platform.MinecraftMainThreadDispatcher
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.ComposeGuiRenderer
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.GuiCommandSink
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.MinecraftRenderContext
+import moe.forpleuvoir.compose_minecraft.platform.textinput.ImePreeditHost
+import moe.forpleuvoir.compose_minecraft.platform.textinput.MinecraftTextInputService
 import moe.forpleuvoir.compose_minecraft.platform.ui.draw.LocalVanillaDrawState
 import moe.forpleuvoir.compose_minecraft.platform.ui.draw.VanillaDrawState
 import moe.forpleuvoir.compose_minecraft.platform.ui.popup.LocalPopupHost
@@ -49,7 +50,6 @@ import moe.forpleuvoir.compose_minecraft.platform.ui.text.LocalCharFilter
  *   无离屏纹理);
  * - 输入(pointer/key)、文字渲染、弹出层等为后续阶段。
  */
-@OptIn(InternalComposeUiApi::class)
 class MinecraftComposeScene(
     width: Int,
     height: Int,
@@ -106,7 +106,7 @@ class MinecraftComposeScene(
      * 当前组合提供的字符过滤器(默认全放行)。由 [setContent] 的组合在每次重组时写入,
      * 供 charTyped 输入分发使用(文本输入计划 §5,LocalCharFilter)。
      */
-    private val charFilter = AtomicReference<(Int) -> Boolean>({ true })
+    private val charFilter = AtomicReference<(Int) -> Boolean> { true }
 
 
     /**
@@ -195,6 +195,9 @@ class MinecraftComposeScene(
     /** 平台接入点实现(factory 注入,默认 [MinecraftPlatformContext]) */
     val platformContext: PlatformContext = platformContextFactory(this)
 
+    internal val imeService: MinecraftTextInputService?
+        get() = platformContext.textInputService as? MinecraftTextInputService
+
     private val scene: ComposeScene = CanvasLayersComposeScene(
         density = Density(density),
         size = IntSize(width.coerceAtLeast(1), height.coerceAtLeast(1)),
@@ -243,6 +246,7 @@ class MinecraftComposeScene(
                 charFilter.set(LocalCharFilter.current)
                 content()
                 PopupHostOverlay()
+                imeService?.let { ImePreeditHost(it, scene.focusManager) }
             }
         }
     }

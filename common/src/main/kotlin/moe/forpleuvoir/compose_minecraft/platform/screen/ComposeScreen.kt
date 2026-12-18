@@ -6,11 +6,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import com.mojang.blaze3d.platform.InputConstants
@@ -19,7 +17,6 @@ import moe.forpleuvoir.compose_minecraft.platform.textinput.ComposeInputBridge.s
 import moe.forpleuvoir.compose_minecraft.platform.textinput.ComposeInputBridge.toCompose
 import moe.forpleuvoir.compose_minecraft.platform.textinput.ComposeInputBridge.toPointerButton
 import moe.forpleuvoir.compose_minecraft.platform.textinput.ComposeInputBridge.toPointerKeyboardModifiers
-import moe.forpleuvoir.compose_minecraft.platform.textinput.MinecraftTextInputService
 import moe.forpleuvoir.compose_minecraft.platform.render.pipeline.ComposeGuiRenderer
 import moe.forpleuvoir.compose_minecraft.platform.render.MinecraftRenderPlugins
 import net.minecraft.client.gui.GuiGraphicsExtractor
@@ -48,9 +45,7 @@ import kotlin.coroutines.cancellation.CancellationException
  *   场景坐标 = 像素(密度默认 1f,1dp == 1 像素;[density] 可配置放大,见构造);
  * - 生命周期:[removed] 时关闭场景(任何被替换/关闭路径都会触发)。
  *
- * IME 支持(实施计划已随实现落地移除):[preeditUpdated] 把系统输入法组合态
- * (preedit)转发到 Compose 编辑缓冲(下划线组合文本);[charTyped] 保持提交文本上屏
- * 并通知 service 计数(组合结束时定位光标)。
+ * [preeditUpdated] 更新独立的预编辑框，[charTyped] 将确认的字符交给 Compose 文本框。
  *
  * 父屏幕能力:
  * - [parent]:打开本屏之前的 Screen。**关闭流程走完后**自动 `setScreen(parent)` 返回父屏 ——
@@ -672,16 +667,6 @@ class ComposeScreen(
     // ── 鼠标输入(阶段 F)──────────────────────────────────────
 
     /**
-     * 平台接入点的 MC IME 服务(文本输入桥接)。
-     *
-     * 平台开放点:platformContext 经 factory 可由下游替换,若自定义实现自持
-     * [MinecraftTextInputService](默认即如此)这里 cast 成功;否则返回 null,
-     * IME 组合态转发(isComposing/onCharTyped/onPreeditChanged)静默失效。
-     */
-    private val MinecraftComposeScene.imeService: MinecraftTextInputService?
-        get() = platformContext.textInputService as? MinecraftTextInputService
-
-    /**
      * 已转发按下、尚未转发的鼠标按钮位集(第 n 位对应 `buttonInfo.button()` == n)。
      *
      * 原版鼠标按下只可能来自窗口客户区:窗口边框 / 标题栏 / 最大化按钮上的按下由系统按非客户区
@@ -694,7 +679,7 @@ class ComposeScreen(
     /**
      * MC 原生 doubleClick 标志(`MouseHandler` 按 250ms/down-to-down/同屏同键计算)不转发给
      * Compose —— 双击由 Compose 手势检测器按事件时间戳自行判定(detectTapGestures /
-     * 文本框选词),该标志仅经 [super.mouseClicked] 透传给 vanilla 子控件链。
+     * 文本框选词),该标志仅经 `super.mouseClicked` 透传给 vanilla 子控件链。
      */
     override fun mouseClicked(event: MouseButtonEvent, doubleClick: Boolean): Boolean = guardedInput(true) {
         // 关闭动画期间吞掉输入:防止连点重复请求关闭 / 打断退出动画
@@ -771,14 +756,7 @@ class ComposeScreen(
 
     // ── 键盘输入(阶段 F)──────────────────────────────────────
 
-    /**
-     * 键盘按下转发到 Compose。
-     *
-     * IME 组合态例外:组合期间 Backspace/Delete/Esc 由系统输入法处理(缩短/清除组合串、
-     * 取消组合),这里直接消费、不进入 Compose 文本处理——否则 Compose 的退格会删除组合
-     * 文本并清除组合区,导致后续 preedit 更新在错误位置重新插入组合文本(与官方桌面 AWT
-     * 组合期间按键不达应用的行为一致)。
-     */
+    /** 组合期间拦截输入法的编辑和选词键，避免改变正文、选区或焦点。 */
     override fun keyPressed(event: MCKeyEvent): Boolean = guardedInput(false) {
         if (closeCoordinator.isClosing) return@guardedInput true
         // IMBlocker: 自动聚焦的文本框若从未被点击, 首次按键(含切换输入法的组合键)也要能补救登记
@@ -797,24 +775,13 @@ class ComposeScreen(
                 || super.keyReleased(event)
     }
 
-    /**
-     * 文本输入(计划 I.1):MC 字符上屏(含中文输入法上屏)→ Compose typed KeyEvent。
-     *
-     * MC 的 charTyped 在字符上屏时被调用;Compose 侧字符输入走 [ComposeKeyEvent] 的
-     * codePoint 字段(KeyEvent.isTypedEvent → TextFieldKeyEventHandler 插入文本),
-     * 因此这里把 [CharacterEvent.codepoint] 直接构造成 typed 事件转发,无需 TextInputService。
-     * 转发前先经 [LocalCharFilter](默认全放行,由业务方覆盖)。
-     *
-     * IME 提交语义:系统输入法的提交文本也经此路径上屏(MC GLFW 分支先触发字符回调再
-     * 触发 preedit null),组合期间先通知 service 计数(组合结束时用于定位光标)。
-     */
-    @OptIn(InternalComposeUiApi::class)
+    /** 提交事件先结束预编辑，再将通过 `LocalCharFilter` 的字符发给当前焦点。 */
     override fun charTyped(event: CharacterEvent): Boolean = guardedInput(false) {
         val scene = composeScene ?: return@guardedInput false
+        scene.imeService?.onCharTyped(event.codepoint)
         if (!scene.isCharAccepted(event.codepoint)) {
             return@guardedInput false
         }
-        scene.imeService?.onCharTyped(event.codepoint)
         val typedEvent = ComposeKeyEvent(
             key = Key.Unknown,
             type = KeyEventType.KeyDown,
@@ -823,11 +790,6 @@ class ComposeScreen(
         scene.sendKeyEvent(typedEvent)
     }
 
-    /**
-     * IME 组合态(preedit)转发(实施计划 §3.2/§4-3):系统输入法的组合串变化(含提交/取消
-     * 后的 null)转发到 [moe.forpleuvoir.compose_minecraft.platform.textinput.MinecraftTextInputService.onPreeditChanged],由 service 转换为
-     * Compose EditCommand 写入编辑缓冲(下划线组合文本/组合区清理/光标定位)。
-     */
     override fun preeditUpdated(event: PreeditEvent?): Boolean = guardedInput(true) {
         composeScene?.imeService?.onPreeditChanged(event)
         true
@@ -904,6 +866,7 @@ class ComposeScreen(
     }
 
     /** 是否处于关闭流程中(该阶段输入被吞掉,防连点重复请求关闭)。 */
+    @Suppress("unused") // 供下游屏幕查询关闭流程
     val isClosing: Boolean get() = closeCoordinator.isClosing
 
     /** 是否暂停游戏(构造参数 [pauseGame];原版 [Screen] 默认为 true)。 */
@@ -913,6 +876,7 @@ class ComposeScreen(
     override fun shouldCloseOnEsc(): Boolean = closeOnEsc
 
     override fun removed() {
+        composeScene?.imeService?.onPreeditChanged(null)
         // 注销本屏渲染器(避免 gui 阶段继续提交已关闭的场景)
         composeScene?.let { ComposeGuiRenderer.unregister(it.renderer) }
         // 世界渲染借用必须在此释放:屏已不在显示,继续占用只会让世界白渲染
@@ -946,14 +910,11 @@ class ComposeScreen(
     }
 
     companion object {
-        /**
-         * IME 组合期间由系统输入法处理的键(GLFW 键码):
-         * Backspace/Delete 缩短或清除组合串,Esc 取消组合。
-         */
         private val IME_COMPOSITION_KEYS = intArrayOf(
-            InputConstants.KEY_BACKSPACE,
-            InputConstants.KEY_DELETE,
-            InputConstants.KEY_ESCAPE,
+            InputConstants.KEY_BACKSPACE, InputConstants.KEY_DELETE, InputConstants.KEY_ESCAPE,
+            InputConstants.KEY_LEFT, InputConstants.KEY_RIGHT, InputConstants.KEY_UP, InputConstants.KEY_DOWN,
+            InputConstants.KEY_HOME, InputConstants.KEY_END, InputConstants.KEY_PAGEUP, InputConstants.KEY_PAGEDOWN,
+            InputConstants.KEY_RETURN, InputConstants.KEY_NUMPADENTER, InputConstants.KEY_SPACE, InputConstants.KEY_TAB,
         )
 
         /**
