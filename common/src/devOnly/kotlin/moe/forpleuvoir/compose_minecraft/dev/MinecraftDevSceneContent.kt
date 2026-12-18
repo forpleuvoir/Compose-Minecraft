@@ -280,6 +280,12 @@ fun MinecraftDevSceneContent() {
                 subtitle = "inline + 块不带接收者:BoxScope/ColumnScope/RowScope 修饰符穿透,链首修饰符不丢",
                 onClick = { ComposeScreen.open { ModifierConditionalDevScene() } },
             )
+
+            DevMenuButton(
+                title = "轮盘菜单测试 (HS RadialMenu)",
+                subtitle = "HS 轮盘实现移植到 dev:几何/分页/颜色/倾斜/选中动画参数实时可调",
+                onClick = { ComposeScreen.open { RadialMenuDevScene() } },
+            )
         }
     }
 }
