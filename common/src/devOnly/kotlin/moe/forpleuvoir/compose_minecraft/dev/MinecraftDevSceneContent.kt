@@ -41,6 +41,12 @@ fun MinecraftDevSceneContent() {
             )
 
             DevMenuButton(
+                title = "渲染 Bug 复现",
+                subtitle = "逐项对照预期与实际绘制，检查裁剪、图层、渐变和路径",
+                onClick = { ComposeScreen.open { RenderBugDevScene() } },
+            )
+
+            DevMenuButton(
                 title = "文本字号测试 (Text / fontSize)",
                 subtitle = "fontSize(sp) 驱动字号:8~48sp 阶梯、行高、窄宽换行、样式叠加",
                 onClick = { ComposeScreen.open { TextDevScene() } },

@@ -16,6 +16,7 @@
 
 package androidx.compose.ui.graphics
 
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
@@ -93,32 +94,6 @@ internal class MinecraftPath(
     override var fillType: PathFillType = PathFillType.NonZero,
 ) : Path {
     private val commands = ArrayList<PathCommand>()
-
-    /**
-     * 从扁平化段数据重建路径(供 [MinecraftCanvas.replayFrom] 回放命令时使用)。
-     */
-    internal constructor(segments: List<PathSegmentData>) : this() {
-        for (segment in segments) {
-            when (segment.type) {
-                PathSegmentType.Move      -> moveTo(segment.points[0], segment.points[1])
-                PathSegmentType.Line      -> lineTo(segment.points[0], segment.points[1])
-                PathSegmentType.Quadratic -> {
-                    quadraticTo(
-                        segment.points[0], segment.points[1],
-                        segment.points[2], segment.points[3]
-                    )
-                }
-
-                PathSegmentType.Cubic     -> cubicTo(
-                    segment.points[0], segment.points[1],
-                    segment.points[2], segment.points[3],
-                    segment.points[4], segment.points[5],
-                )
-
-                PathSegmentType.Close     -> close()
-            }
-        }
-    }
 
     private sealed class PathCommand {
         class MoveTo(val x: Float, val y: Float) : PathCommand()
@@ -208,6 +183,7 @@ internal class MinecraftPath(
         // - forceMoveTo = false → 已有当前点时,先加一条「当前点 → 弧起点」的直线段再接弧;
         //   路径尚无当前点时退化为起新轮廓。
         // 命令里保留 forceMoveTo,由 segments() 决定发射 Move 还是 Line。
+        val startsContour = forceMoveTo || commands.isEmpty() || commands.last() === PathCommand.Close
         commands.add(
             PathCommand.ArcTo(
                 rect.left, rect.top, rect.right, rect.bottom,
@@ -222,7 +198,7 @@ internal class MinecraftPath(
         val endRad = (startAngleDegrees + sweepAngleDegrees) * PI.toFloat() / 180f
         lastX = cx + rx * cos(endRad)
         lastY = cy + ry * sin(endRad)
-        if (forceMoveTo) {
+        if (startsContour) {
             val startRad = startAngleDegrees * PI.toFloat() / 180f
             startX = cx + rx * cos(startRad)
             startY = cy + ry * sin(startRad)
@@ -234,14 +210,14 @@ internal class MinecraftPath(
 
     override fun addRect(rect: Rect, direction: Path.Direction) {
         when (direction) {
-            Path.Direction.CounterClockwise -> {
+            Path.Direction.Clockwise -> {
                 moveTo(rect.left, rect.top)
                 lineTo(rect.right, rect.top)
                 lineTo(rect.right, rect.bottom)
                 lineTo(rect.left, rect.bottom)
             }
 
-            Path.Direction.Clockwise        -> {
+            Path.Direction.CounterClockwise -> {
                 moveTo(rect.left, rect.top)
                 lineTo(rect.left, rect.bottom)
                 lineTo(rect.right, rect.bottom)
@@ -262,7 +238,7 @@ internal class MinecraftPath(
         val steps = 32
         var first = true
         for (i in 0..steps) {
-            val angle = i * 2.0 * PI / steps
+            val angle = i * (if (direction == Path.Direction.Clockwise) 2.0 else -2.0) * PI / steps
             val x = cx + rx * cos(angle)
             val y = cy + ry * sin(angle)
             if (first) {
@@ -284,21 +260,38 @@ internal class MinecraftPath(
         addRoundRect(roundRect, Path.Direction.CounterClockwise)
 
     override fun addRoundRect(roundRect: RoundRect, direction: Path.Direction) {
-        val left = roundRect.left
-        val top = roundRect.top
-        val right = roundRect.right
-        val bottom = roundRect.bottom
-        val rx = roundRect.bottomLeftCornerRadius.x.coerceIn(0f, (right - left) / 2f)
-        val ry = roundRect.bottomLeftCornerRadius.y.coerceIn(0f, (bottom - top) / 2f)
-        moveTo(left + rx, top)
-        lineTo(right - rx, top)
-        quadraticTo(right, top, right, top + ry)
-        lineTo(right, bottom - ry)
-        quadraticTo(right, bottom, right - rx, bottom)
-        lineTo(left + rx, bottom)
-        quadraticTo(left, bottom, left, bottom - ry)
-        lineTo(left, top + ry)
-        quadraticTo(left, top, left + rx, top)
+        val width = roundRect.width
+        val height = roundRect.height
+        if (width <= 0f || height <= 0f) return
+        val corners = listOf(
+            roundRect.topLeftCornerRadius, roundRect.topRightCornerRadius,
+            roundRect.bottomRightCornerRadius, roundRect.bottomLeftCornerRadius,
+        ).map { radius ->
+            if (radius.x > 0f && radius.y > 0f) radius else CornerRadius.Zero
+        }
+        // 平台适配点：相邻圆角共用一条边，超出边长时四角按同一比例缩放。
+        val scale = minOf(
+            width / maxOf(width, corners[0].x + corners[1].x, corners[2].x + corners[3].x),
+            height / maxOf(height, corners[0].y + corners[3].y, corners[1].y + corners[2].y),
+        )
+        val clockwise = direction == Path.Direction.Clockwise
+        for (step in 0..3) {
+            val i = if (clockwise) step else (4 - step) % 4
+            val left = i == 0 || i == 3
+            val top = i < 2
+            val x = if (left) roundRect.left else roundRect.right
+            val y = if (top) roundRect.top else roundRect.bottom
+            val rx = corners[i].x * scale
+            val ry = corners[i].y * scale
+            if (rx == 0f || ry == 0f) {
+                if (step == 0) moveTo(x, y) else lineTo(x, y)
+            } else {
+                val cx = if (left) x + rx else x - rx
+                val cy = if (top) y + ry else y - ry
+                val angle = (i * 90f + if (clockwise) 180f else 270f) % 360f
+                arcTo(Rect(cx - rx, cy - ry, cx + rx, cy + ry), angle, if (clockwise) 90f else -90f, step == 0)
+            }
+        }
         close()
     }
 
@@ -369,6 +362,11 @@ internal class MinecraftPath(
     }
 
     override fun translate(offset: Offset) {
+        if (commands.isEmpty()) return
+        lastX += offset.x
+        lastY += offset.y
+        startX += offset.x
+        startY += offset.y
         for (i in commands.indices) {
             when (val c = commands[i]) {
                 is PathCommand.MoveTo  -> commands[i] = PathCommand.MoveTo(c.x + offset.x, c.y + offset.y)
@@ -641,7 +639,7 @@ internal class MinecraftPathMeasure : PathMeasure {
 /**
  * Minecraft 平台 ImageBitmap(CPU 像素缓冲,0xAARRGGBB)。
  *
- * 平台适配点:绘制端由 [moe.forpleuvoir.compose_minecraft.platform.render.MinecraftImageTextureCache]
+ * 平台适配点:绘制端由 [moe.forpleuvoir.compose_minecraft.platform.render.util.MinecraftImageTextureCache]
  * 在渲染线程按需上传为 GpuTexture(按位图身份缓存);本类只持 CPU 像素。
  */
 internal class MinecraftImageBitmap(
@@ -718,7 +716,7 @@ internal class MinecraftCanvas internal constructor(
          * 颜色滤镜:渲染端对最终色应用。
          * [NativeColorFilter.colorMatrix] → 颜色矩阵;[color] 为调制色
          * (BlendModeColorFilter 的 tint / LightingColorFilter 的 multiply),
-         * [add] 为 LightingColorFilter 的 add 分量。
+         * `add` 为 LightingColorFilter 的 add 分量。
          */
         val colorFilter: NativeColorFilter? = null,
         /** 混合模式(draw 级):渲染端按 BlendMode 选择 blend;SrcOver = 默认 alpha 合成 */
@@ -748,9 +746,9 @@ internal class MinecraftCanvas internal constructor(
          * 图层级 3D 变换矩阵(行主序 4x4,含透视分量;null = 普通 2D 命令)。
          *
          * 平台适配点:GraphicsLayer 的 rotationX/rotationY(3D 透视)无法用
-         * 2D 画布矩阵表达,由 [GraphicsLayer.draw] 3D 分支构建行主序 4x4 矩阵后
+         * 2D 画布矩阵表达,由 `GraphicsLayer.draw` 3D 分支构建行主序 4x4 矩阵后
          * 经 [MinecraftCanvas.replayFrom3D] 附加到纯色几何命令;
-         * 渲染端 [moe.forpleuvoir.compose_minecraft.platform.render.MinecraftRenderContext]
+         * 渲染端 [moe.forpleuvoir.compose_minecraft.platform.render.pipeline.MinecraftRenderContext]
          * 检测到非 null 时走 CPU 顶点透视变换路径。
          * 文本/阴影/渐变命令在 [MinecraftCanvas.with3D] 中已降级为 2D 仿射近似,
          * 本字段恒为 null。
@@ -834,6 +832,7 @@ internal class MinecraftCanvas internal constructor(
         override val paint: PaintSnapshot,
         /** 路径的扁平化段数据(与 [MinecraftPath.segments] 一致) */
         val segments: List<MinecraftPath.PathSegmentData>,
+        val fillType: PathFillType,
         override val layer3D: FloatArray? = null,
     ) : DrawCommand
 
@@ -884,7 +883,7 @@ internal class MinecraftCanvas internal constructor(
         val dstHeight: Int,
     ) : DrawCommand
 
-    /** 文本绘制命令(由 [MinecraftParagraph] 记录)。平台适配点:携带 MC 样式快照 */
+    /** 文本绘制命令(由 `MinecraftParagraph` 记录)。平台适配点:携带 MC 样式快照 */
     class DrawTextCommand(
         override val matrix: FloatArray,
         override val clip: Rect?,
@@ -934,7 +933,7 @@ internal class MinecraftCanvas internal constructor(
 
     /**
      * 阴影命令(CPU 离屏真模糊):携带内容矩形(局部)与扩散距离,
-     * 渲染端经 [moe.forpleuvoir.compose_minecraft.platform.render.MinecraftShadowRenderer] 提交。
+     * 渲染端经 [moe.forpleuvoir.compose_minecraft.platform.render.renderer.MinecraftShadowRenderer] 提交。
      * [offsetX]/[offsetY] 为投影偏移(光源反方向,局部单位):阴影本体 =
      * 内容矩形平移该偏移后的矩形。
      */
@@ -978,9 +977,7 @@ internal class MinecraftCanvas internal constructor(
     /** 清空上一帧记录 */
     internal fun clearCommands() {
         drawCommands.clear()
-        // 复用录制画布时,上一次录制遗留的矩阵/裁剪必须一并清掉:
-        // GraphicsLayer.record 的 clip=true 分支会往裁剪栈压一层且不回弹,
-        // 栈底元素也可能被 translate/scale 直接改写。
+        // 每次录制从单位矩阵和无裁剪的根状态开始。
         matrixStack.clear()
         matrixStack.addLast(Matrix())
         clipStack.clear()
@@ -1094,16 +1091,7 @@ internal class MinecraftCanvas internal constructor(
             // 目标根空间;按 concat 后的矩阵换算会叠加命令自身矩阵造成双重变换。
             val base = Matrix(currentMatrix.values.copyOf())
             concat(Matrix(command.matrix.copyOf()))
-            // 平台适配点(修复):command.clip 压栈必须与 save/restore 严格配对。
-            // 此前 clipStack.addLast 是不平衡的额外压栈,restore() 只弹 save() 那一层,
-            // 每回放一条带 clip 的命令就泄漏一层裁剪到 clipStack —— 后续兄弟元素被错误
-            // 裁剪(多行文本触发,因 clipToBounds 图层录制命令全部携带 clip)。
-            var clipPushed = false
-            command.clip?.let { clip ->
-                val rootClip = base.map(clip)
-                clipStack.addLast(currentClip?.intersect(rootClip) ?: rootClip)
-                clipPushed = true
-            }
+            command.clip?.let { intersectClip(base.map(it)) }
             val snapshot = command.paint
             if (snapshot != null) {
                 val paint = MinecraftPaint(
@@ -1116,6 +1104,9 @@ internal class MinecraftCanvas internal constructor(
                     // 图层级/命令级混合透传(命令优先,图层回退)
                     blendMode = if (snapshot.blendMode == BlendMode.SrcOver) layerBlendMode else snapshot.blendMode,
                     shader = snapshot.shader,
+                    strokeJoin = snapshot.strokeJoin,
+                    strokeMiterLimit = snapshot.strokeMiterLimit,
+                    pathEffect = snapshot.pathEffect,
                 ).apply {
                     // 图层级/命令级滤镜透传(命令优先,图层回退)经内部通道注入
                     nativeColorFilter = snapshot.colorFilter ?: layerColorFilter
@@ -1141,10 +1132,8 @@ internal class MinecraftCanvas internal constructor(
                         values[1] = base.values[4]
                         values[4] = base.values[1]
                         values[5] = base.values[5]
-                        values[10] = 1f
                         values[12] = base.values[12]
                         values[13] = base.values[13]
-                        values[15] = 1f
                     }
                     val layer3DWithBase = Matrix(Array(16) { i -> command.layer3D!![i] }.toFloatArray())
                         .apply { timesAssign(baseRow) }
@@ -1202,7 +1191,7 @@ internal class MinecraftCanvas internal constructor(
 
                         is DrawPathCommand         -> record(
                             DrawPathCommand(
-                                origM, clipNow, paintSnap, command.segments,
+                                origM, clipNow, paintSnap, command.segments, command.fillType,
                                 layer3D = layer3DWithBase,
                             )
                         )
@@ -1275,11 +1264,13 @@ internal class MinecraftCanvas internal constructor(
                                 paint,
                             )
 
-                        is DrawPathCommand         ->
-                            drawPath(MinecraftPath(command.segments), paint)
+                        is DrawPathCommand -> record(
+                            DrawPathCommand(snapshot(), currentClip, paint.snapshot(), command.segments, command.fillType)
+                        )
 
-                        is DrawPointsCommand       ->
-                            drawPoints(command.pointMode, command.points, paint)
+                        is DrawPointsCommand -> record(
+                            DrawPointsCommand(snapshot(), currentClip, paint.snapshot(), command.pointMode, command.points)
+                        )
 
                         is DrawVerticesCommand     -> record(
                             DrawVerticesCommand(
@@ -1353,7 +1344,6 @@ internal class MinecraftCanvas internal constructor(
                     )
                 )
             }
-            if (clipPushed) clipStack.removeLast()
             restore()
         }
     }
@@ -1542,7 +1532,7 @@ internal class MinecraftCanvas internal constructor(
             )
 
             is DrawPathCommand         -> DrawPathCommand(
-                matrix, clip, paint3D(), segments,
+                matrix, clip, paint3D(), segments, fillType,
                 layer3D = layer3D,
             )
 
@@ -1708,11 +1698,12 @@ internal class MinecraftCanvas internal constructor(
         if (clipOp == ClipOp.Difference) {
             throw UnsupportedOperationException("clipRect(Difference) is not supported in v1")
         }
-        // 平台适配点(修复):裁剪一律换算到**屏幕空间**再入栈。
-        // 不同矩阵状态下的局部矩形不能直接相交(会得到退化矩形,如 336x0,
-        // 导致 MC enableScissor 崩溃);统一换算为屏幕空间后相交才有效。
-        val screen = Matrix(currentMatrix.values.copyOf()).map(Rect(left, top, right, bottom))
-        clipStack.addLast(currentClip?.intersect(screen) ?: screen)
+        intersectClip(currentMatrix.map(Rect(left, top, right, bottom)))
+    }
+
+    /** 平台适配点：在当前保存层内对屏幕坐标求交，栈深度仅由 save 和 restore 管理。 */
+    private fun intersectClip(screen: Rect) {
+        clipStack[clipStack.lastIndex] = currentClip?.intersect(screen) ?: screen
     }
 
     override fun clipPath(path: Path, clipOp: ClipOp) {
@@ -1720,7 +1711,6 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawLine(p1: Offset, p2: Offset, paint: Paint) {
-        validatePaint(paint)
         record(
             DrawLineCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1730,7 +1720,6 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
-        validatePaint(paint)
         record(
             DrawRectCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1743,7 +1732,6 @@ internal class MinecraftCanvas internal constructor(
         left: Float, top: Float, right: Float, bottom: Float,
         radiusX: Float, radiusY: Float, paint: Paint,
     ) {
-        validatePaint(paint)
         record(
             DrawRoundRectCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1754,7 +1742,6 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawOval(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
-        validatePaint(paint)
         record(
             DrawOvalCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1764,7 +1751,6 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawCircle(center: Offset, radius: Float, paint: Paint) {
-        validatePaint(paint)
         record(
             DrawCircleCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1777,7 +1763,6 @@ internal class MinecraftCanvas internal constructor(
         left: Float, top: Float, right: Float, bottom: Float,
         startAngle: Float, sweepAngle: Float, useCenter: Boolean, paint: Paint,
     ) {
-        validatePaint(paint)
         record(
             DrawArcCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1788,30 +1773,27 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawPath(path: Path, paint: Paint) {
-        validatePaint(paint)
         if (path !is MinecraftPath) {
             throw UnsupportedOperationException("drawPath only support MinecraftPath,actual: ${path::class.simpleName}")
         }
         record(
             DrawPathCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
-                segments = path.segments(),
+                segments = path.segments(), fillType = path.fillType,
             )
         )
     }
 
     override fun drawPoints(pointMode: PointMode, points: List<Offset>, paint: Paint) {
-        validatePaint(paint)
         record(
             DrawPointsCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
-                pointMode = pointMode, points = points,
+                pointMode = pointMode, points = points.toList(),
             )
         )
     }
 
     override fun drawRawPoints(pointMode: PointMode, points: FloatArray, paint: Paint) {
-        validatePaint(paint)
         val list = ArrayList<Offset>(points.size / 2)
         var i = 0
         while (i + 1 < points.size) {
@@ -1827,7 +1809,6 @@ internal class MinecraftCanvas internal constructor(
     }
 
     override fun drawVertices(vertices: Vertices, blendMode: BlendMode, paint: Paint) {
-        validatePaint(paint)
         // drawVertices 的 blendMode 是独立参数,优先于 paint.blendMode
         // (官方 Skia 语义:drawVertices(vertices, blendMode, paint) 的 blendMode 覆盖画笔);
         // SrcOver 时直接用画笔快照,非 SrcOver 时覆盖快照的 blendMode。
@@ -1873,7 +1854,6 @@ internal class MinecraftCanvas internal constructor(
         if (image !is MinecraftImageBitmap) {
             throw UnsupportedOperationException("drawImageRect only support MinecraftImageBitmap,actual: ${image::class.simpleName}")
         }
-        validatePaint(paint)
         record(
             DrawImageRectCommand(
                 matrix = snapshot(), clip = currentClip, paint = paint.snapshot(),
@@ -1889,11 +1869,6 @@ internal class MinecraftCanvas internal constructor(
     override fun enableZ() = Unit
 
     override fun disableZ() = Unit
-
-    private fun validatePaint(paint: Paint) {
-        // blendMode 支持 17 种可表达模式(渲染端经 BlendPipelines 切换 pipeline),
-        // 其余 12 种高级模式(Overlay/Difference/...)渲染端回退 SrcOver —— 记录端不拦截。
-    }
 }
 
 fun Canvas.recordCustomDraw(
@@ -1918,10 +1893,10 @@ fun Canvas.recordCustomDraw(
 /**
  * 自定义绘制命令:扩展点,用于承载非标准 Compose 绘制的自定义渲染内容。
  *
- * 由 [MinecraftRenderPlugin] 机制消费,内置标签:
- * - `"mc_texture"`:MC 纹理渲染,data 为 [TextureDrawData]
+ * 由 `MinecraftRenderPlugin` 机制消费,内置标签:
+ * - `"mc_texture"`:MC 纹理渲染,data 为 `TextureDrawData`
  *
- * 外部 mod 开发者通过注册 [MinecraftRenderPlugin] 处理自定义标签,无需直接使用本类。
+ * 外部 mod 开发者通过注册 `MinecraftRenderPlugin` 处理自定义标签,无需直接使用本类。
  */
 internal class DrawCustomCommand(
     override val matrix: FloatArray,

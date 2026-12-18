@@ -626,11 +626,7 @@ class CanvasDrawScope : DrawScope {
         filterQuality: FilterQuality = DefaultFilterQuality,
     ): Paint =
         selectPaint(style).apply {
-            // Modulate the color alpha directly
-            // instead of configuring a separate alpha parameter
-            val targetColor = color.modulate(alpha)
-            if (this.color != targetColor) this.color = targetColor
-            if (this.shader != null) this.shader = null
+            setSolidColor(color, alpha)
             if (this.colorFilter != colorFilter) this.colorFilter = colorFilter
             if (this.blendMode != blendMode) this.blendMode = blendMode
             if (this.filterQuality != filterQuality) this.filterQuality = filterQuality
@@ -649,11 +645,7 @@ class CanvasDrawScope : DrawScope {
         filterQuality: FilterQuality = DefaultFilterQuality,
     ) =
         obtainStrokePaint().apply {
-            // Modulate the color alpha directly
-            // instead of configuring a separate alpha parameter
-            val targetColor = color.modulate(alpha)
-            if (this.color != targetColor) this.color = targetColor
-            if (this.shader != null) this.shader = null
+            setSolidColor(color, alpha)
             if (this.colorFilter != colorFilter) this.colorFilter = colorFilter
             if (this.blendMode != blendMode) this.blendMode = blendMode
             if (this.strokeWidth != strokeWidth) this.strokeWidth = strokeWidth
@@ -691,6 +683,14 @@ class CanvasDrawScope : DrawScope {
             if (this.pathEffect != pathEffect) this.pathEffect = pathEffect
             if (this.filterQuality != filterQuality) this.filterQuality = filterQuality
         }
+
+    /** 平台适配点：纯色的透明度已合入颜色，独立的画笔透明度保持为 1。 */
+    private fun Paint.setSolidColor(color: Color, opacity: Float) {
+        val targetColor = color.modulate(opacity)
+        if (this.color != targetColor) this.color = targetColor
+        if (alpha != 1f) alpha = 1f
+        if (shader != null) shader = null
+    }
 
     /** Returns a [Color] modulated with the given alpha value */
     private fun Color.modulate(alpha: Float): Color =

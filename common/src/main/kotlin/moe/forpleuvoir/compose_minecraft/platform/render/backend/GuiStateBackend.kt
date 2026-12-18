@@ -92,7 +92,7 @@ internal class GuiStateBackend : GeometryBackend {
                     val gradDx = shader.to.x - shader.from.x
                     val gradDy = shader.to.y - shader.from.y
                     // 沿梯度主方向细分
-                    if (kotlin.math.abs(gradDx) >= kotlin.math.abs(gradDy)) {
+                    if (abs(gradDx) >= abs(gradDy)) {
                         for (i in 0 until segs) {
                             val x0 = l + (r - l) * i / segs
                             val x1 = l + (r - l) * (i + 1) / segs
@@ -199,6 +199,7 @@ internal class GuiStateBackend : GeometryBackend {
             GeometryTessellator.arc(
                 cmd.left, cmd.top, cmd.right, cmd.bottom,
                 cmd.startAngle, cmd.sweepAngle, cmd.useCenter,
+                cap = cmd.paint.strokeCap,
                 fill = cmd.paint.style == PaintingStyle.Fill,
                 strokeWidth = cmd.paint.strokeWidth,
                 sink = sink,
@@ -234,6 +235,7 @@ internal class GuiStateBackend : GeometryBackend {
         addTriangles(sink, cmd, scissor) { sink ->
             GeometryTessellator.path(
                 cmd.segments,
+                fillType = cmd.fillType,
                 fill = cmd.paint.style == PaintingStyle.Fill,
                 strokeWidth = cmd.paint.strokeWidth,
                 cap = cmd.paint.strokeCap,
@@ -1072,6 +1074,7 @@ internal class GuiStateBackend : GeometryBackend {
 
             is DrawPathCommand      -> {
                 mix(6)
+                mixB(command.fillType == PathFillType.EvenOdd)
                 for (seg in command.segments) {
                     mix(seg.type.ordinal)
                     mix(seg.points.size)

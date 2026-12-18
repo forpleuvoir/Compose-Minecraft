@@ -157,6 +157,7 @@ internal class RasterBackend(
             GeometryTessellator.arc(
                 cmd.left, cmd.top, cmd.right, cmd.bottom,
                 cmd.startAngle, cmd.sweepAngle, cmd.useCenter,
+                cap = cmd.paint.strokeCap,
                 fill = cmd.paint.style == PaintingStyle.Fill,
                 strokeWidth = cmd.paint.strokeWidth,
                 sink = s,
@@ -185,6 +186,7 @@ internal class RasterBackend(
         tessellate(out, width, height, cmd) { s ->
             GeometryTessellator.path(
                 cmd.segments,
+                fillType = cmd.fillType,
                 fill = cmd.paint.style == PaintingStyle.Fill,
                 strokeWidth = cmd.paint.strokeWidth,
                 cap = cmd.paint.strokeCap,
@@ -621,21 +623,16 @@ internal class RasterBackend(
             if (denom == 0f) return@repeat
             val invDenom = 1f / denom
 
-            // 存疑(未修复):顶点色 alpha(aa/ba/ca)已解出但未参与最终 alpha 计算,
-            // 下方 a 只由 coverage 得出 —— CPU 光栅化的三角形渐变忽略逐顶点 alpha。
-            // 当前行为正常,复现"逐顶点 alpha 不生效"时优先看此处。
+            // 快照按重心坐标插值 RGB，边缘透明度由 coverage 决定。
             val ar = acol shr 16 and 0xFF
             val ag = acol shr 8 and 0xFF
             val ab = acol and 0xFF
-            val aa = acol ushr 24 and 0xFF
             val br = bcol shr 16 and 0xFF
             val bg = bcol shr 8 and 0xFF
             val bb = bcol and 0xFF
-            val ba = bcol ushr 24 and 0xFF
             val cr = ccol shr 16 and 0xFF
             val cg = ccol shr 8 and 0xFF
             val cb = ccol and 0xFF
-            val ca = ccol ushr 24 and 0xFF
 
             for (py in minY..maxY) {
                 val y = py + 0.5f

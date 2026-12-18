@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.CornerPathEffect
 import androidx.compose.ui.graphics.DashPathEffect
 import androidx.compose.ui.graphics.MinecraftPath
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.PointMode
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -107,8 +108,8 @@ internal object GeometryTessellator {
         var vertexCount: Int = 0
             private set
 
-        private fun ensure(extra: Int) {
-            val need = vertexCount * 3 + extra
+        private fun ensureVertexCapacity() {
+            val need = vertexCount * 3 + 3
             if (need > data.size) {
                 var size = data.size
                 while (size < need) size *= 2
@@ -117,7 +118,7 @@ internal object GeometryTessellator {
         }
 
         fun vertex(x: Float, y: Float, cov: Float) {
-            ensure(3)
+            ensureVertexCapacity()
             val i = vertexCount * 3
             data[i] = x
             data[i + 1] = y
@@ -159,9 +160,8 @@ internal object GeometryTessellator {
      * 段数 = π / acos(1 - 0.1/r),钳制 [12, 1024]。
      */
     private fun arcSegments(radiusPx: Float): Int {
-        val r = radiusPx
-        if (r <= 0.2f) return 12
-        val half = acos((1f - 0.1f / r).coerceIn(-1f, 1f))
+        if (radiusPx <= 0.2f) return 12
+        val half = acos((1f - 0.1f / radiusPx).coerceIn(-1f, 1f))
         return ceil(PI / half).toInt().coerceIn(12, 1024)
     }
 
@@ -324,7 +324,6 @@ internal object GeometryTessellator {
                 //    若 i 是首点(无前一点),跳过方向检查(靠 2)兜底)。
                 val ref = if (j > i) j else i - 1
                 if (ref >= 0 && distToLine(jx, jy, ix, iy, pts[ref * 2], pts[ref * 2 + 1]) > eps) {
-                    canExtend = false
                     break
                 }
                 // 2) 弦高检查:所有中间点(含新点)到新弦 (i, j+1) 的距离 ≤ eps
@@ -671,7 +670,14 @@ internal object GeometryTessellator {
         if (abs(area2) < 1e-6f) return
         val orientation = if (area2 >= 0f) 1 else -1
 
-        val w = 1.5f / sink.aaScale
+        val inner = fillBand(pts, orientation, sink)
+        fillInner(inner, n, pts, n, sink)
+    }
+
+    /** 返回抗锯齿带实心一侧的轮廓。孔洞的实心侧位于轮廓外部。 */
+    private fun fillBand(pts: FloatArray, orientation: Int, sink: Sink, hole: Boolean = false): FloatArray {
+        val n = pts.size / 2
+        val w = (if (hole) -1.5f else 1.5f) / sink.aaScale
         val outer = offsetPolygon(pts, n, w, orientation)
         val inner = offsetPolygon(pts, n, -w, orientation)
 
@@ -695,8 +701,151 @@ internal object GeometryTessellator {
             sink.triangle(ax, ay, 0f, bx, by, 0f, qx, qy, 1.5f)
             sink.triangle(ax, ay, 0f, qx, qy, 1.5f, ix, iy, 1.5f)
         }
-        // 3. 内部填充:收缩轮廓内 fan / 耳切,coverage = 到原始轮廓真距离(≥ 1.5px,饱和)
-        fillInner(inner, n, pts, n, sink)
+        return inner
+    }
+
+    /** 非水平边在扫描带内的交点。上下端点按 y 排序，绕数保留原方向。 */
+    private class FillEdge(
+        val x0: Float, val y0: Float, val x1: Float, val y1: Float,
+    ) {
+        val top = min(y0, y1)
+        val bottom = max(y0, y1)
+        val winding = if (y1 > y0) 1 else -1
+
+        fun xAt(y: Float): Float = when (y) {
+            y0 -> x0
+            y1 -> x1
+            else -> x0 + (x1 - x0) * ((y - y0) / (y1 - y0))
+        }
+    }
+
+    private fun PathFillType.containsWinding(winding: Int): Boolean =
+        if (this == PathFillType.EvenOdd) winding and 1 != 0 else winding != 0
+
+    /**
+     * 多轮廓共同决定填充区域。彼此分离的边界沿用单轮廓的抗锯齿带，
+     * 孔洞的实心侧朝外。相交或间距不足时直接扫描原始边，避免偏移带覆盖相邻区域。
+     */
+    private fun fillContours(contours: List<FloatArray>, rule: PathFillType, sink: Sink) {
+        gradientBudget = GRADIENT_SUBDIVIDE_BUDGET
+        val cores = ArrayList<FloatArray>()
+        val margin = 3f / sink.aaScale
+        val sides = IntArray(contours.size)
+        for ((index, pts) in contours.withIndex()) {
+            val n = pts.size / 2
+            val area = signedArea2(pts, n)
+            if (abs(area) < 1e-6f || findCrossings(pts, n).isNotEmpty()) {
+                scanFill(contours, rule, sink)
+                return
+            }
+            var outside = 0
+            for (other in contours) {
+                if (other === pts) continue
+                if (boundariesMeet(pts, other, margin)) {
+                    scanFill(contours, rule, sink)
+                    return
+                }
+                for (i in other.indices step 2) {
+                    val j = (i + 2) % other.size
+                    val y0 = other[i + 1]
+                    val y1 = other[j + 1]
+                    if ((y0 > pts[1]) == (y1 > pts[1])) continue
+                    val x = other[i] + (pts[1] - y0) * (other[j] - other[i]) / (y1 - y0)
+                    if (x > pts[0]) outside += if (y1 > y0) 1 else -1
+                }
+            }
+            val direction = if (area > 0f) 1 else -1
+            val insideFilled = rule.containsWinding(outside + direction)
+            if (insideFilled != rule.containsWinding(outside)) {
+                sides[index] = if (insideFilled) 1 else -1
+            }
+        }
+        for ((i, pts) in contours.withIndex()) {
+            if (sides[i] == 0) continue
+            val orientation = if (signedArea2(pts, pts.size / 2) > 0f) 1 else -1
+            cores.add(fillBand(pts, orientation, sink, hole = sides[i] < 0))
+        }
+        // 只保留实心与空白之间的边界，每次跨越都切换内外状态。
+        scanFill(cores, PathFillType.EvenOdd, sink)
+    }
+
+    private fun boundariesMeet(a: FloatArray, b: FloatArray, margin: Float): Boolean {
+        for (i in a.indices step 2) {
+            val j = (i + 2) % a.size
+            val ax = a[i]
+            val ay = a[i + 1]
+            val bx = a[j]
+            val by = a[j + 1]
+            for (k in b.indices step 2) {
+                val l = (k + 2) % b.size
+                val cx = b[k]
+                val cy = b[k + 1]
+                val dx = b[l]
+                val dy = b[l + 1]
+                if (max(ax, bx) + margin < min(cx, dx) || max(cx, dx) + margin < min(ax, bx) ||
+                    max(ay, by) + margin < min(cy, dy) || max(cy, dy) + margin < min(ay, by)
+                ) continue
+                val cSide = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                val dSide = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
+                val aSide = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
+                val bSide = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
+                if (cSide * dSide < 0f && aSide * bSide < 0f) return true
+                if (distToSegment(ax, ay, cx, cy, dx, dy) <= margin) return true
+            }
+        }
+        return false
+    }
+
+    /** 顶点与交点的纵坐标划分扫描带，带内各边的左右次序固定。 */
+    private fun scanFill(contours: List<FloatArray>, rule: PathFillType, sink: Sink) {
+        val edges = ArrayList<FillEdge>()
+        val levels = sortedSetOf<Float>()
+        for (pts in contours) {
+            for (i in pts.indices step 2) {
+                val j = (i + 2) % pts.size
+                if (pts[i + 1] == pts[j + 1]) continue
+                val edge = FillEdge(pts[i], pts[i + 1], pts[j], pts[j + 1])
+                levels.add(edge.top)
+                levels.add(edge.bottom)
+                for (other in edges) {
+                    val top = max(edge.top, other.top)
+                    val bottom = min(edge.bottom, other.bottom)
+                    if (top >= bottom) continue
+                    val d0 = edge.xAt(top) - other.xAt(top)
+                    val d1 = edge.xAt(bottom) - other.xAt(bottom)
+                    if (d0 * d1 < 0f) levels.add(top + (bottom - top) * (d0 / (d0 - d1)))
+                }
+                edges.add(edge)
+            }
+        }
+        val active = ArrayList<FillEdge>()
+        val iterator = levels.iterator()
+        if (!iterator.hasNext()) return
+        var top = iterator.next()
+        while (iterator.hasNext()) {
+            val bottom = iterator.next()
+            active.clear()
+            edges.filterTo(active) { it.top <= top && it.bottom >= bottom }
+            val mid = (top + bottom) * 0.5f
+            active.sortBy { it.xAt(mid) }
+            var winding = 0
+            var left: FillEdge? = null
+            for (edge in active) {
+                winding += edge.winding
+                if (rule.containsWinding(winding)) {
+                    if (left == null) left = edge
+                } else if (left != null) {
+                    val lt = left.xAt(top)
+                    val lb = left.xAt(bottom)
+                    val rt = edge.xAt(top)
+                    val rb = edge.xAt(bottom)
+                    if (rt > lt) emitFillTriangle(sink, lt, top, OPAQUE, rt, top, OPAQUE, lb, bottom, OPAQUE)
+                    if (rb > lb) emitFillTriangle(sink, rt, top, OPAQUE, rb, bottom, OPAQUE, lb, bottom, OPAQUE)
+                    left = null
+                }
+            }
+            top = bottom
+        }
     }
 
     /** 内部填充:收缩轮廓内凸 → 形心扇形 / 凹 → 耳切 */
@@ -1011,9 +1160,9 @@ internal object GeometryTessellator {
     private fun splitFill(pts: FloatArray, n: Int, crossings: List<Crossing>, sink: Sink) {
         // 每条边上的命中点(交点 + 两端点),按 t 排序
         val hits = Array(n) { ArrayList<Hit>(4) }
-        for (c in crossings) {
-            hits[c.i].add(Hit(c.t, c.x, c.y, c.j, c.u))
-            hits[c.j].add(Hit(c.u, c.x, c.y, c.i, c.t))
+        for ((i, t, j, u, x, y) in crossings) {
+            hits[i].add(Hit(t, x, y, j, u))
+            hits[j].add(Hit(u, x, y, i, t))
         }
         for (i in 0 until n) {
             hits[i].add(Hit(0f, pts[i * 2], pts[i * 2 + 1], -1, -1f))
@@ -1123,15 +1272,14 @@ internal object GeometryTessellator {
 
     private fun isConvex(pts: FloatArray, n: Int): Boolean {
         if (n < 3) return true
-        val xs = pts
         var sign = 0
         for (i in 0 until n) {
             val a = (i - 1 + n) % n
             val c = (i + 1) % n
-            val abx = xs[i * 2] - xs[a * 2]
-            val aby = xs[i * 2 + 1] - xs[a * 2 + 1]
-            val bcx = xs[c * 2] - xs[i * 2]
-            val bcy = xs[c * 2 + 1] - xs[i * 2 + 1]
+            val abx = pts[i * 2] - pts[a * 2]
+            val aby = pts[i * 2 + 1] - pts[a * 2 + 1]
+            val bcx = pts[c * 2] - pts[i * 2]
+            val bcy = pts[c * 2 + 1] - pts[i * 2 + 1]
             val cross = abx * bcy - aby * bcx
             val len = sqrt((abx * abx + aby * aby) * (bcx * bcx + bcy * bcy))
             if (len < 1e-6f) continue
@@ -1262,11 +1410,11 @@ internal object GeometryTessellator {
 
         /**
          * 带段 (po→o 外轮廓, pi→i 内轮廓) 剖分:
-         * - 直线段([isArc]=false):**中心线点(cA/cB)剖分** —— 四条轮廓边全 0、
+         * - 直线段(`isArc`=false):**中心线点(cA/cB)剖分** —— 四条轮廓边全 0、
          *   中心线点 cA/cB 为 +h;相邻段共享中心线点,coverage 场在段边界
          *   连续,**不产生分段线**(段中心剖分的 M 不同 → 段边界斜率不一致 →
          *   每段一条可见线,仅直线段不得使用);
-         * - join 弧段([isArc]=true):**段中心 M=(po+o+i+pi)/4 剖分** —— 弧段
+         * - join 弧段(`isArc`=true):**段中心 M=(po+o+i+pi)/4 剖分** —— 弧段
          *   对称时 M = 顶点 V,不退化、覆盖完整(四边形绕 M 的 4 三角形),
          *   且相邻弧段共享 M=V → 无分段线、无缝隙(中心线点剖分在弧段
          *   cA=cB=V 会退化成零面积三角形 → 带中央缝隙 → 转角毛刺)。
@@ -1317,7 +1465,7 @@ internal object GeometryTessellator {
     /**
      * 轮廓带展开入口(任意折线):先按 [pathEffect] 做几何预处理
      * (corner 倒圆 / dash 弧长切分),再交给 [strokeBand] 带展开。
-     * [pts] 为 [x, y] 平铺中心线顶点。
+     * [ptsIn] 为 (x, y) 平铺中心线顶点。
      */
     private fun strokeRing(
         ptsIn: FloatArray, closed: Boolean, strokeWidth: Float,
@@ -1681,11 +1829,6 @@ internal object GeometryTessellator {
     }
 
     /**
-     * butt 端帽:端边(端点处 ±n·h 连线)coverage 0,向带内 1.5px 梯形 +1.5;
-     * 端边外侧 fringe + 两端角帽(与带长边 fringe 衔接)。
-     * [sign] = +1 首端,-1 末端(带外方向)。
-     */
-    /**
      * butt 端帽:端边(端点处 ±n·h 连线)本身就是带轮廓的一部分(带四边形在
      * 端边 coverage = 0,向带内由带四边形自然渐显),因此只补:
      * - 端边外侧 fringe(0 → -1.5):向带外 1.5px 渐隐;
@@ -1709,7 +1852,7 @@ internal object GeometryTessellator {
         cornerCap(ix, iy, -nx, -ny, dirX, dirY, w, sink)
     }
 
-    /** 凸角角帽:两个外侧方向 [n1]/[n2] 之间的楔形(coverage 顶点 0 → fringe -1) */
+    /** 凸角角帽:两个外侧方向 `n1`/`n2` 之间的楔形(coverage 顶点 0 → fringe -1) */
     private fun cornerCap(px: Float, py: Float, n1x: Float, n1y: Float, n2x: Float, n2y: Float, w: Float, sink: Sink) {
         if (w <= 0f) return
         val ax = px + n1x * w
@@ -1764,12 +1907,12 @@ internal object GeometryTessellator {
     /**
      * 椭圆弧。startAngle/sweepAngle 单位为度,0° = 3 点钟,正 sweep 顺时针(y-down)。
      * fill + useCenter → 扇形;fill + !useCenter → 弓形(弦闭合);
-     * stroke → 弧带(两端 butt cap)。
+     * stroke + useCenter 以圆心闭合，开放弧使用画笔端帽。
      */
     fun arc(
         left: Float, top: Float, right: Float, bottom: Float,
         startAngleDeg: Float, sweepAngleDeg: Float, useCenter: Boolean,
-        fill: Boolean, strokeWidth: Float, sink: Sink,
+        fill: Boolean, strokeWidth: Float, sink: Sink, cap: StrokeCap,
         join: StrokeJoin = StrokeJoin.Miter, miterLimit: Float = 4f, pathEffect: PathEffect? = null,
     ) {
         val rx = (right - left) / 2f
@@ -1778,23 +1921,20 @@ internal object GeometryTessellator {
         val cx = (left + right) / 2f
         val cy = (top + bottom) / 2f
         val start = startAngleDeg * PI / 180.0
-        val sweep = sweepAngleDeg * PI / 180.0
+        val fullCircle = abs(sweepAngleDeg) >= 360f
+        val sweep = sweepAngleDeg.coerceIn(-360f, 360f) * PI / 180.0
         val radiusPx = max(rx, ry) * sink.aaScale
         val segments = max(4, ceil(abs(sweep) / (2.0 * PI) * (if (fill) arcSegments(radiusPx) else strokeSegments(radiusPx))).toInt())
         val pts = ellipsePoints(cx, cy, rx, ry, start, sweep, segments)
+        val sector = useCenter && !fullCircle
+        val outline = if (sector) pts.copyOf(pts.size + 2).also {
+            it[pts.size] = cx
+            it[pts.size + 1] = cy
+        } else pts
         if (fill) {
-            if (useCenter) {
-                val n = segments + 2
-                val full = FloatArray(n * 2)
-                for (i in 0 until (segments + 1) * 2) full[i] = pts[i]
-                full[(segments + 1) * 2] = cx
-                full[(segments + 1) * 2 + 1] = cy
-                fillPolygon(full, sink)
-            } else {
-                fillPolygon(pts, sink)
-            }
+            fillPolygon(outline, sink)
         } else {
-            strokeRing(pts, false, strokeWidth, StrokeCap.Butt, join, miterLimit, pathEffect, sink)
+            strokeRing(outline, sector || fullCircle, strokeWidth, cap, join, miterLimit, pathEffect, sink)
         }
     }
 
@@ -1806,8 +1946,8 @@ internal object GeometryTessellator {
      * 边缘色,整块会退化为纯色;网格太粗则会出现肉眼可见的三角形棱面
      * (径向/扫描看起来「乱七八糟」)。
      *
-     * 自适应细分:小矩形按 [minCell] 细分保证平滑,大矩形按总单元数
-     * [maxCells] 自动放大单元避免三角形数量失控;单边行列再封顶 [maxAxis]。
+     * 自适应细分:小矩形按 `minCell` 细分保证平滑,大矩形按总单元数
+     * `maxCells` 自动放大单元避免三角形数量失控;单边行列再封顶 `maxAxis`。
      */
     fun rectGrid(
         left: Float, top: Float, right: Float, bottom: Float,
@@ -1930,11 +2070,11 @@ internal object GeometryTessellator {
 
     /**
      * Path 绘制。segments 为扁平化段(Move/Line/Quadratic/Cubic/Close)。
-     * fill → 每子路径三环填充(凸/凹/自交统一);
-     * stroke → 每子路径轮廓带(开放子路径按 [cap] 端帽,闭合子路径圆 join)。
+     * 填充按 fillType 合并轮廓，描边按子路径分别展开。
      */
     fun path(
         segments: List<MinecraftPath.PathSegmentData>,
+        fillType: PathFillType,
         fill: Boolean,
         strokeWidth: Float,
         cap: StrokeCap,
@@ -1945,9 +2085,15 @@ internal object GeometryTessellator {
     ) {
         val subpaths = flatten(segments, sink.aaScale)
         if (fill) {
-            for ((points) in subpaths) {
-                if (points.size < 6) continue
-                fillPolygon(points, sink)
+            if (subpaths.size == 1) {
+                val points = subpaths.first().points
+                if (points.size >= 6) fillPolygon(points, sink)
+            } else if (subpaths.isNotEmpty()) {
+                val contours = subpaths.mapNotNull { path ->
+                    if (path.points.size < 6) null
+                    else simplifyPolygon(path.points, sink.aaScale).takeIf { it.size >= 6 }
+                }
+                fillContours(contours, fillType, sink)
             }
         } else {
             for ((points, closed) in subpaths) {

@@ -91,6 +91,17 @@ internal object ColorEvaluator {
             else                        -> Color.White.toArgb(alphaMul)
         }
     }
+    /** Decal 范围外以 NaN 表示透明采样。 */
+    fun tilePosition(t: Float, tileMode: TileMode): Float = when (tileMode) {
+        TileMode.Repeated -> (t - floor(t)).coerceIn(0f, 1f)
+        TileMode.Mirror -> {
+            val phase = (t - floor(t)) * 2f
+            if (phase > 1f) 2f - phase else phase
+        }
+        TileMode.Decal -> if (t in 0f..1f) t else Float.NaN
+        else -> t.coerceIn(0f, 1f)
+    }
+
     fun sampleGradient(
         t: Float,
         colors: List<Color>,
@@ -99,26 +110,8 @@ internal object ColorEvaluator {
         alphaMul: Float,
         colorFilter: NativeColorFilter?,
     ): Int {
-        val clampedT = when (tileMode) {
-            TileMode.Clamp    -> t.coerceIn(0f, 1f)
-            TileMode.Repeated -> {
-                val ft = t - floor(t)
-                ft.coerceIn(0f, 1f)
-            }
-
-            TileMode.Mirror   -> {
-                val ft = t - floor(t)
-                val mt = (ft * 2f).let { if (it > 1f) 2f - it else it }
-                mt.coerceIn(0f, 1f)
-            }
-
-            TileMode.Decal    -> {
-                if (t < 0f || t > 1f) return 0x00000000
-                t
-            }
-
-            else              -> t.coerceIn(0f, 1f)
-        }
+        val clampedT = tilePosition(t, tileMode)
+        if (clampedT.isNaN()) return 0
         return when {
             stops == null             -> {
                 if (colors.size == 1) return colorToArgb(colors[0], alphaMul, colorFilter)
@@ -153,42 +146,9 @@ internal object ColorEvaluator {
         val colors = IntArray(vc)
         when (shader) {
             is LinearGradientShaderData -> {
-                var dx = shader.to.x - shader.from.x
-                var dy = shader.to.y - shader.from.y
-                var fromX = shader.from.x
-                var fromY = shader.from.y
-                var minX = Float.MAX_VALUE
-                var maxX = -Float.MAX_VALUE
-                var minY = Float.MAX_VALUE
-                var maxY = -Float.MAX_VALUE
-                var i = 0; while (i + 2 < vertices.size) {
-                    val vx = vertices[i]
-                    val vy = vertices[i + 1]
-                    if (vx < minX) minX = vx; if (vx > maxX) maxX = vx
-                    if (vy < minY) minY = vy; if (vy > maxY) maxY = vy
-                    i += 3
-                }
-                val boxW = (maxX - minX).coerceAtLeast(1f)
-                val boxH = (maxY - minY).coerceAtLeast(1f)
-                val scaleThreshold = 4f
-                if (dx.isFinite() && kotlin.math.abs(dx) > boxW * scaleThreshold) {
-                    dx = boxW; fromX = minX
-                }
-                if (dy.isFinite() && kotlin.math.abs(dy) > boxH * scaleThreshold) {
-                    dy = boxH; fromY = minY
-                }
-                val dot = dx * dx + dy * dy
-                if (dot > 0f) {
-                    val invDot = 1f / dot
-                    for (i in 0 until vc) {
-                        val vx = vertices[i * 3]
-                        val vy = vertices[i * 3 + 1]
-                        val t = ((vx - fromX) * dx + (vy - fromY) * dy) * invDot
-                        colors[i] = sampleGradient(t, shader.colors, shader.colorStops, shader.tileMode, alphaMul, colorFilter)
-                    }
-                } else {
-                    val base = colorToArgb(shader.colors.first(), alphaMul, colorFilter)
-                    colors.fill(base)
+                for (i in 0 until vc) {
+                    val t = gradientTAt(vertices[i * 3], vertices[i * 3 + 1], shader)
+                    colors[i] = sampleGradient(t, shader.colors, shader.colorStops, shader.tileMode, alphaMul, colorFilter)
                 }
             }
 
@@ -216,20 +176,12 @@ internal object ColorEvaluator {
             }
 
             else                        -> {
-                val base = paintColorArgb(shader, alphaMul, colorFilter)
-                colors.fill(base)
+                colors.fill(colorToArgb(Color.White, alphaMul, colorFilter))
             }
         }
         return colors
     }
-    fun paintColorArgb(
-        shader: Shader,
-        alphaMul: Float,
-        colorFilter: NativeColorFilter?,
-    ): Int = applyColorFilter(
-        Color.White.toArgb(alphaMul),
-        colorFilter,
-    )
+
     fun lerpColor(a: Color, b: Color, t: Float): Color {
         val ct = t.coerceIn(0f, 1f)
         // RGB 直插(与 CPU 光栅化路径 RasterGradientSampler.lerpColorARGB 一致):

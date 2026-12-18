@@ -231,6 +231,7 @@ internal class PerspectiveBackend(internal var sink: GuiCommandSink) {
                 GeometryTessellator.arc(
                     command.left, command.top, command.right, command.bottom,
                     command.startAngle, command.sweepAngle, command.useCenter,
+                    cap = command.paint.strokeCap,
                     fill = paint.style == PaintingStyle.Fill,
                     strokeWidth = paint.strokeWidth,
                     sink = sink,
@@ -255,6 +256,7 @@ internal class PerspectiveBackend(internal var sink: GuiCommandSink) {
             is DrawPathCommand                     -> tessellated { sink ->
                 GeometryTessellator.path(
                     command.segments,
+                    fillType = command.fillType,
                     fill = paint.style == PaintingStyle.Fill,
                     strokeWidth = paint.strokeWidth,
                     cap = paint.strokeCap,

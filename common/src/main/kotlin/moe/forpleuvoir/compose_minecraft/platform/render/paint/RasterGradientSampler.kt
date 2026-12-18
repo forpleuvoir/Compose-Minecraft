@@ -6,7 +6,6 @@ import androidx.compose.ui.graphics.RadialGradientShaderData
 import androidx.compose.ui.graphics.Shader
 import androidx.compose.ui.graphics.SweepGradientShaderData
 import androidx.compose.ui.graphics.TileMode
-import kotlin.math.floor
 import kotlin.math.sqrt
 
 /**
@@ -19,8 +18,6 @@ import kotlin.math.sqrt
  *   非色相通道的渐变两端各一个色标即可,色相渐变由调用方给多个色标表达;
  * - 取整方式(`Color.toArgbInt`,truncate)与 GPU 系 `ColorEvaluator.toArgb`(roundToInt)不同,
  *   各自保留原样。
- *
- * 搬移原则: 只做结构搬移,函数体逐字保留;可见性 private→internal(跨文件调用)。
  */
 internal object RasterGradientSampler {
 
@@ -30,39 +27,12 @@ internal object RasterGradientSampler {
         vertexCount: Int,
         alphaMul: Float,
     ): IntArray {
-        val vc = vertices.size / 3
-        val colors = IntArray(vc)
+        val colors = IntArray(vertexCount)
         when (shader) {
             is LinearGradientShaderData -> {
-                var dx = shader.to.x - shader.from.x
-                var dy = shader.to.y - shader.from.y
-                var fromX = shader.from.x
-                var fromY = shader.from.y
-                var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
-                var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-                var i = 0; while (i + 2 < vertices.size) {
-                    val vx = vertices[i]; val vy = vertices[i + 1]
-                    if (vx < minX) minX = vx; if (vx > maxX) maxX = vx
-                    if (vy < minY) minY = vy; if (vy > maxY) maxY = vy
-                    i += 3
-                }
-                val boxW = (maxX - minX).coerceAtLeast(1f)
-                val boxH = (maxY - minY).coerceAtLeast(1f)
-                val scaleThreshold = 4f
-                if (dx.isFinite() && kotlin.math.abs(dx) > boxW * scaleThreshold) { dx = boxW; fromX = minX }
-                if (dy.isFinite() && kotlin.math.abs(dy) > boxH * scaleThreshold) { dy = boxH; fromY = minY }
-                val dot = dx * dx + dy * dy
-                if (dot > 0f) {
-                    val invDot = 1f / dot
-                    var vi = 0; var i = 0
-                    while (i + 2 < vertices.size) {
-                        val vx = vertices[i]; val vy = vertices[i + 1]
-                        val t = ((vx - fromX) * dx + (vy - fromY) * dy) * invDot
-                        colors[vi] = sampleGradient(t, shader.colors, shader.colorStops, shader.tileMode, alphaMul)
-                        vi++; i += 3
-                    }
-                } else {
-                    colors.fill(colors.firstOrNull() ?: 0)
+                for (i in 0 until vertexCount) {
+                    val t = ColorEvaluator.gradientTAt(vertices[i * 3], vertices[i * 3 + 1], shader)
+                    colors[i] = sampleGradient(t, shader.colors, shader.colorStops, shader.tileMode, alphaMul)
                 }
             }
             is RadialGradientShaderData -> {
@@ -109,23 +79,8 @@ internal object RasterGradientSampler {
         tileMode: TileMode,
         alphaMul: Float,
     ): Int {
-        val clampedT = when (tileMode) {
-            TileMode.Clamp -> t.coerceIn(0f, 1f)
-            TileMode.Repeated -> {
-                val ft = t - floor(t)
-                ft.coerceIn(0f, 1f)
-            }
-            TileMode.Mirror -> {
-                val ft = t - floor(t)
-                val mt = (ft * 2f).let { if (it > 1f) 2f - it else it }
-                mt.coerceIn(0f, 1f)
-            }
-            TileMode.Decal -> {
-                if (t < 0f || t > 1f) return 0x00000000
-                t
-            }
-            else -> t.coerceIn(0f, 1f)
-        }
+        val clampedT = ColorEvaluator.tilePosition(t, tileMode)
+        if (clampedT.isNaN()) return 0
         val color = if (stops == null) {
             if (colors.size == 1) return colors[0].toArgbInt(alphaMul)
             val idx = (clampedT * (colors.size - 1)).toInt().coerceIn(0, colors.size - 2)
