@@ -170,12 +170,12 @@ internal class MinecraftTextLayout(
         // 整段宽度记在段尾 char 的增量上。必须在「增量」阶段调整后再统一累积 ——
         // 若只在累积结果上局部覆写各 span 区间,span 之后的全部位置仍携带替代文本的
         // 旧宽度(实测 ⑬:tag rect.x 被 "[红块]" 字面宽度污染 +34px、断行整体错位)。
-        for (span in placeholders.sortedBy { it.start }) {
-            val s = span.start.coerceIn(0, n)
-            val e = span.end.coerceIn(s, n)
+        for ((start, end, width1) in placeholders.sortedBy { it.start }) {
+            val s = start.coerceIn(0, n)
+            val e = end.coerceIn(s, n)
             if (e <= s) continue
             for (j in s until e) inc[j] = 0f
-            inc[e - 1] += span.width
+            inc[e - 1] += width1
         }
         // 第二遍:重建累积
         val arr = FloatArray(n + 1)
