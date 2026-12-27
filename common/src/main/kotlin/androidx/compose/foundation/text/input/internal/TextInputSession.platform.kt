@@ -91,17 +91,20 @@ internal suspend fun PlatformTextInputSession.platformSpecificTextInputSession(
     coroutineScope {
         fun focusedRectInRoot(): Rect? {
             val layoutResult = layoutState.layoutResult ?: return null
-            val layoutCoords = layoutState.textLayoutNodeCoordinates ?: return null
+            val layoutCoords = layoutState.textLayoutNodeCoordinates?.takeIf { it.isAttached } ?: return null
             return layoutResult
                 .getCursorRect(state.visualText.selection.max)
                 .translate(layoutCoords.localToRoot(Offset.Zero))
         }
 
-        fun textFieldRectInRoot() = layoutState.decoratorNodeCoordinates?.boundsInRoot()
+        fun textFieldRectInRoot() =
+            layoutState.decoratorNodeCoordinates?.takeIf { it.isAttached }?.boundsInRoot()
 
-        fun textClippingRectInRoot() = layoutState.coreNodeCoordinates?.boundsInRoot()
+        fun textClippingRectInRoot() =
+            layoutState.coreNodeCoordinates?.takeIf { it.isAttached }?.boundsInRoot()
 
-        fun unclippedTextOffsetInRoot() = layoutState.textLayoutNodeCoordinates?.positionInRoot()
+        fun unclippedTextOffsetInRoot() =
+            layoutState.textLayoutNodeCoordinates?.takeIf { it.isAttached }?.positionInRoot()
 
         startInputMethod(
             MinecraftPlatformTextInputMethodRequest(

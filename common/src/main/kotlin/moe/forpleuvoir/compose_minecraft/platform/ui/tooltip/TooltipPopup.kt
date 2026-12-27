@@ -6,6 +6,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -16,7 +18,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.node.GlobalPositionAwareModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.UnplacedAwareModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -32,7 +37,7 @@ import moe.forpleuvoir.compose_minecraft.platform.ui.popup.register
 import kotlin.math.roundToInt
 
 /**
- * 原版 tooltip 定位:实现 `DefaultTooltipPositioner` 同款算法 ——
+ * 原版 tooltip 定位:实现 `DefaultTooltipPositioner` 同款算法 ——
  * 鼠标 + 偏移(20, -20)起手,超出右边界翻转回退 24、贴边 4,超出下边界贴底
  * (高度 + 3 边距)。所有数值参数化,默认 = 原版。
  *
@@ -117,6 +122,8 @@ class TooltipPositionProvider(
  * @param lines tooltip 数据([TooltipLines] 由 itemTooltipLines / tooltipLinesOf 构建)。
  * @param positionProvider 定位策略。
  * @param guiScaleEnabled 是否启用原版 guiScale。
+ * @param density 自定义 Compose 密度(覆盖 [LocalDensity])。null = 自动读取场景密度。
+ * @param isAnchorAttached 绘制前查询锚点是否仍可附着;返回 false 时跳过内容绘制。
  */
 @Composable
 fun TooltipPopup(
@@ -128,6 +135,7 @@ fun TooltipPopup(
     /** 自定义 Compose 密度(覆盖 [LocalDensity])。null = 自动读取场景密度。 */
     density: Float? = null,
     properties: PopupProperties = PopupProperties(focusable = false),
+    isAnchorAttached: () -> Boolean = { true },
 ) {
     val popupHost = LocalPopupHost.current
     if (!visible || popupHost == null || lines.lines.isEmpty()) return
@@ -157,7 +165,9 @@ fun TooltipPopup(
         val pixelH = ((size.height + MinecraftTooltipRenderer.TOTAL_OUTER_PADDING) * finalScale).roundToInt().coerceAtLeast(1)
         // dp 尺寸 = 像素尺寸 / density(Compose 场景密度)
         Canvas(Modifier.size((pixelW / densityValue).dp, (pixelH / densityValue).dp)) {
-            drawMinecraftTooltip(lines, outer, outer, if (guiScaleEnabled) null else densityValue, multiplier)
+            if (isAnchorAttached()) {
+                drawMinecraftTooltip(lines, outer, outer, if (guiScaleEnabled) null else densityValue, multiplier)
+            }
         }
     }
 }
@@ -188,23 +198,38 @@ fun Modifier.minecraftTooltip(
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val isHovered by source.collectIsHoveredAsState()
     var mousePosition by remember { mutableStateOf(Offset.Zero) }
-    var layoutCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val anchorState = remember { TooltipAnchorState() }
+    val popupKey = remember { Any() }
 
-    fun windowMouse(): Offset = layoutCoordinates?.localToWindow(mousePosition) ?: mousePosition
+    fun windowMouse(): Offset {
+        val coordinates = anchorState.layoutCoordinates
+        return if (coordinates != null && coordinates.isAttached) {
+            coordinates.localToWindow(mousePosition)
+        } else {
+            mousePosition
+        }
+    }
 
     val provider = positionProvider ?: TooltipPositionProvider(
         mouse = { windowMouse() },
     )
 
-    if (isHovered) {
+    DisposableEffect(Unit) {
+        onDispose {
+            anchorState.clear()
+        }
+    }
+
+    if (isHovered && anchorState.isPlaced) {
         TooltipPopup(
-            key = lines,
+            key = popupKey,
             visible = true,
             lines = lines,
             positionProvider = provider,
             guiScaleEnabled = guiScaleEnabled,
             density = density,
             properties = properties,
+            isAnchorAttached = { anchorState.isAttached },
         )
     }
 
@@ -215,17 +240,82 @@ fun Modifier.minecraftTooltip(
             } else Modifier
         )
         .then(
-            if (positionProvider == null) {
-                Modifier
-                    .onGloballyPositioned { layoutCoordinates = it }
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Main)
-                                mousePosition = event.changes.firstOrNull()?.position ?: Offset.Zero
+            Modifier
+                .tooltipAnchor(anchorState)
+                .then(
+                    if (positionProvider == null) {
+                        Modifier.pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                    mousePosition = event.changes.firstOrNull()?.position ?: Offset.Zero
+                                }
                             }
                         }
-                    }
-            } else Modifier
+                    } else Modifier
+                )
         )
 }
+
+/**
+ * 锚点布局坐标与可附着状态:放置时写入坐标,取消放置或节点分离时清空。
+ */
+@Stable
+private class TooltipAnchorState {
+    var layoutCoordinates: LayoutCoordinates? by mutableStateOf(null)
+        private set
+    var isPlaced: Boolean by mutableStateOf(false)
+        private set
+
+    /** 已记录的坐标仍在节点链上且可执行坐标换算。 */
+    val isAttached: Boolean
+        get() = layoutCoordinates?.isAttached == true
+
+    fun update(coordinates: LayoutCoordinates?) {
+        val attached = coordinates?.takeIf { it.isAttached }
+        layoutCoordinates = attached
+        isPlaced = attached != null
+    }
+
+    fun clear() = update(null)
+}
+
+private class TooltipAnchorNode(var state: TooltipAnchorState) :
+    Modifier.Node(),
+    GlobalPositionAwareModifierNode,
+    UnplacedAwareModifierNode {
+
+    override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
+        state.update(coordinates)
+    }
+
+    override fun onUnplaced() {
+        state.clear()
+    }
+
+    override fun onDetach() {
+        state.clear()
+    }
+}
+
+private class TooltipAnchorElement(private val state: TooltipAnchorState) :
+    ModifierNodeElement<TooltipAnchorNode>() {
+
+    override fun create(): TooltipAnchorNode = TooltipAnchorNode(state)
+
+    override fun update(node: TooltipAnchorNode) {
+        node.state = state
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is TooltipAnchorElement && other.state === state
+
+    override fun hashCode(): Int = state.hashCode()
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "tooltipAnchor"
+    }
+}
+
+private fun Modifier.tooltipAnchor(state: TooltipAnchorState): Modifier =
+    this then TooltipAnchorElement(state)
